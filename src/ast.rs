@@ -1,13 +1,12 @@
-use std::{sync::Arc, collections::BTreeMap};
+use std::{collections::BTreeMap, sync::Arc};
 
 use time::Date;
 
 // Re-export from dblentry-core so all existing crate::ast::AccountType references work
-pub use dblentry_core::models::{AccountType, AccountExpression, CostMethod};
-
+pub use dblentry_core::models::{AccountExpression, AccountType, CostMethod};
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Statement{
+pub enum Statement {
     Create(CreateCommand),
     Get(GetExpression),
     Set(SetCommand),
@@ -73,7 +72,7 @@ pub enum Compounding {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IntoJournalExpression {
     pub date: Expression,
-    pub description: Expression,    
+    pub description: Expression,
     pub operations: Vec<LedgerOperation>,
 }
 
@@ -120,7 +119,7 @@ pub struct SplitCommand {
 #[derive(Debug, Clone, PartialEq)]
 pub struct JournalExpression {
     pub date: Expression,
-    pub description: Expression,    
+    pub description: Expression,
     pub amount: Expression,
     pub operations: Vec<LedgerOperation>,
     pub dimensions: BTreeMap<Arc<str>, Expression>,
@@ -158,10 +157,16 @@ pub enum UnaryExpression {
     IsNull(Box<Expression>),
     IsNotNull(Box<Expression>),
     Literal(Literal),
-    Property { name: Arc<str>, key: Arc<str> },
+    Property {
+        name: Arc<str>,
+        key: Arc<str>,
+    },
     Parameter(Arc<str>),
     Identifier(Arc<str>),
-    Alias { source: Box<Expression>, alias: Arc<str> },
+    Alias {
+        source: Box<Expression>,
+        alias: Arc<str>,
+    },
     DimensionExpression(Box<DimensionExpression>),
     Rate(Arc<str>),
 }
@@ -170,17 +175,20 @@ impl UnaryExpression {
     pub fn literal(value: Literal) -> Expression {
         Expression::UnaryExpression(UnaryExpression::Literal(value))
     }
-    
+
     pub fn parameter(name: Arc<str>) -> Expression {
         Expression::UnaryExpression(UnaryExpression::Parameter(name))
     }
-    
+
     pub fn property(name: Arc<str>, key: Arc<str>) -> Expression {
         Expression::UnaryExpression(UnaryExpression::Property { name, key })
     }
 
     pub fn alias(source: Expression, alias: Arc<str>) -> Expression {
-        Expression::UnaryExpression(Self::Alias { source: Box::new(source), alias })
+        Expression::UnaryExpression(Self::Alias {
+            source: Box::new(source),
+            alias,
+        })
     }
 
     pub fn not(cond: Expression) -> Expression {
@@ -200,15 +208,16 @@ impl UnaryExpression {
     }
 
     pub fn dimension(id: Arc<str>, value: Expression) -> Expression {
-        Expression::UnaryExpression(Self::DimensionExpression(Box::new(DimensionExpression { id, value })))
+        Expression::UnaryExpression(Self::DimensionExpression(Box::new(DimensionExpression {
+            id,
+            value,
+        })))
     }
 
     pub fn rate(id: Arc<str>) -> Expression {
         Expression::UnaryExpression(Self::Rate(id))
     }
 }
-
-
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
@@ -226,7 +235,7 @@ pub enum Literal {
 pub enum BinaryExpression {
     And(Box<Expression>, Box<Expression>),
     Or(Box<Expression>, Box<Expression>),
-    
+
     Eq(Box<Expression>, Box<Expression>),
     Ne(Box<Expression>, Box<Expression>),
     Lt(Box<Expression>, Box<Expression>),
@@ -234,14 +243,13 @@ pub enum BinaryExpression {
     Gt(Box<Expression>, Box<Expression>),
     Ge(Box<Expression>, Box<Expression>),
     In(Box<Expression>, Box<Expression>),
-    
+
     Add(Box<Expression>, Box<Expression>),
     Subtract(Box<Expression>, Box<Expression>),
     Multiply(Box<Expression>, Box<Expression>),
     Divide(Box<Expression>, Box<Expression>),
     Modulo(Box<Expression>, Box<Expression>),
     Exponent(Box<Expression>, Box<Expression>),
-
 }
 
 impl BinaryExpression {
@@ -304,7 +312,6 @@ impl BinaryExpression {
     pub fn exponent(a: Expression, b: Expression) -> Expression {
         Expression::BinaryExpression(Self::Exponent(Box::new(a), Box::new(b)))
     }
-
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -313,58 +320,66 @@ pub enum VariadicExpression {
     FunctionExpression(FunctionExpression),
     CaseExpression(CaseExpression),
     ListExpression(ListExpression),
-
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionExpression {
-    pub name: Arc<str>, 
+    pub name: Arc<str>,
     pub args: Vec<Expression>,
-    pub position_in_query: usize
+    pub position_in_query: usize,
 }
 
 impl FunctionExpression {
-  pub fn function(name: Arc<str>, args: Vec<Expression>, position_in_query: usize) -> Expression {
-    Expression::VariadicExpression(VariadicExpression::FunctionExpression(FunctionExpression{ name, args, position_in_query }))
-  }
+    pub fn function(name: Arc<str>, args: Vec<Expression>, position_in_query: usize) -> Expression {
+        Expression::VariadicExpression(VariadicExpression::FunctionExpression(FunctionExpression {
+            name,
+            args,
+            position_in_query,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaseExpression {
     pub match_: Option<Box<Expression>>,
-    pub when : Vec<(Expression, Expression)>,
-    pub else_: Option<Box<Expression>>
+    pub when: Vec<(Expression, Expression)>,
+    pub else_: Option<Box<Expression>>,
 }
 
 impl CaseExpression {
-  pub fn case(match_: Option<Expression>, when: Vec<(Expression, Expression)>, else_: Option<Expression>) -> Expression {
-    Expression::VariadicExpression(VariadicExpression::CaseExpression(CaseExpression{ 
-      match_: match_.map(Box::new),
-      when, 
-      else_ : else_.map(Box::new)
-    }))
-  }
+    pub fn case(
+        match_: Option<Expression>,
+        when: Vec<(Expression, Expression)>,
+        else_: Option<Expression>,
+    ) -> Expression {
+        Expression::VariadicExpression(VariadicExpression::CaseExpression(CaseExpression {
+            match_: match_.map(Box::new),
+            when,
+            else_: else_.map(Box::new),
+        }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListExpression {
-    pub elements : Vec<Expression>,
+    pub elements: Vec<Expression>,
 }
 
 impl ListExpression {
-  pub fn list(elements: Vec<Expression>) -> Expression {
-    Expression::VariadicExpression(VariadicExpression::ListExpression(ListExpression{ elements }))
-  }
+    pub fn list(elements: Vec<Expression>) -> Expression {
+        Expression::VariadicExpression(VariadicExpression::ListExpression(ListExpression {
+            elements,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GetExpression {
-    pub elements : Vec<Expression>,
+    pub elements: Vec<Expression>,
 }
 
 impl GetExpression {
-  pub fn get(elements: Vec<Expression>) -> GetExpression {
-    GetExpression{ elements }
-  }
+    pub fn get(elements: Vec<Expression>) -> GetExpression {
+        GetExpression { elements }
+    }
 }
-

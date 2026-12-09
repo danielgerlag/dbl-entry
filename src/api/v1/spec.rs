@@ -37,7 +37,8 @@ pub async fn fql_spec_handler(
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
             FQL_REFERENCE_MD.to_string(),
-        ).into_response()
+        )
+            .into_response()
     } else {
         let resp = FqlSpecResponse {
             version: "1.0",
@@ -49,7 +50,8 @@ pub async fn fql_spec_handler(
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
             serde_json::to_string(&resp).unwrap(),
-        ).into_response()
+        )
+            .into_response()
     }
 }
 

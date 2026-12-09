@@ -7,8 +7,12 @@ pub mod models;
 pub mod storage;
 
 // Re-export key types at crate root for convenience
-pub use models::{DataValue, StatementTxn, TrialBalanceItem, AccountType, AccountExpression, Lot, LotItem, CostMethod};
-pub use models::write::{CreateJournalCommand, LedgerEntryCommand, CreateRateCommand, SetRateCommand};
 pub use models::read::JournalEntry;
+pub use models::write::{
+    CreateJournalCommand, CreateRateCommand, LedgerEntryCommand, SetRateCommand,
+};
+pub use models::{
+    AccountExpression, AccountType, CostMethod, DataValue, Lot, LotItem, StatementTxn,
+    TrialBalanceItem,
+};
 pub use storage::{StorageBackend, StorageError, TransactionId};
-

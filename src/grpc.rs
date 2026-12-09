@@ -7,8 +7,8 @@ use crate::{
     evaluator::QueryVariables,
     lexer,
     models::DataValue,
-    storage::{StorageBackend, DEFAULT_ENTITY},
     statement_executor::{ExecutionContext, StatementExecutor},
+    storage::{StorageBackend, DEFAULT_ENTITY},
 };
 
 pub mod pb {
@@ -24,20 +24,29 @@ fn escape_fql(s: &str) -> String {
 
 /// Validate that a value contains only safe identifier characters.
 fn is_safe_identifier(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }
 
 #[allow(clippy::result_large_err)]
 fn validate_identifier(s: &str, field: &str) -> Result<(), Status> {
     if !is_safe_identifier(s) {
-        return Err(Status::invalid_argument(format!("Invalid {}: must be alphanumeric", field)));
+        return Err(Status::invalid_argument(format!(
+            "Invalid {}: must be alphanumeric",
+            field
+        )));
     }
     Ok(())
 }
 
 /// Returns the entity_id to use, defaulting to DEFAULT_ENTITY if empty.
 fn resolve_entity_id(entity_id: &str) -> &str {
-    if entity_id.is_empty() { DEFAULT_ENTITY } else { entity_id }
+    if entity_id.is_empty() {
+        DEFAULT_ENTITY
+    } else {
+        entity_id
+    }
 }
 
 pub struct DblEntryService {
@@ -51,7 +60,11 @@ impl DblEntryService {
     }
 
     #[allow(clippy::result_large_err)]
-    fn execute_fql_with_entity(&self, fql: &str, entity_id: &str) -> Result<Vec<crate::statement_executor::ExecutionResult>, Status> {
+    fn execute_fql_with_entity(
+        &self,
+        fql: &str,
+        entity_id: &str,
+    ) -> Result<Vec<crate::statement_executor::ExecutionResult>, Status> {
         let statements = lexer::parse(fql)
             .map_err(|e| Status::invalid_argument(format!("Parse error: {}", e)))?;
 
@@ -125,7 +138,8 @@ impl DblEntry for DblEntryService {
         request: Request<pb::CreateEntityRequest>,
     ) -> Result<Response<pb::CreateEntityResponse>, Status> {
         let req = request.into_inner();
-        self.storage.create_entity(&req.name)
+        self.storage
+            .create_entity(&req.name)
             .map_err(|e| Status::internal(format!("{}", e)))?;
         Ok(Response::new(pb::CreateEntityResponse { success: true }))
     }
@@ -134,7 +148,12 @@ impl DblEntry for DblEntryService {
         &self,
         _request: Request<pb::ListEntitiesRequest>,
     ) -> Result<Response<pb::ListEntitiesResponse>, Status> {
-        let entities: Vec<String> = self.storage.list_entities().iter().map(|e| e.to_string()).collect();
+        let entities: Vec<String> = self
+            .storage
+            .list_entities()
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
         Ok(Response::new(pb::ListEntitiesResponse { entities }))
     }
 
@@ -145,7 +164,11 @@ impl DblEntry for DblEntryService {
         let req = request.into_inner();
         validate_identifier(&req.id, "account ID")?;
         validate_identifier(&req.account_type, "account type")?;
-        let fql = format!("CREATE ACCOUNT @{} {}", req.id, req.account_type.to_uppercase());
+        let fql = format!(
+            "CREATE ACCOUNT @{} {}",
+            req.id,
+            req.account_type.to_uppercase()
+        );
         self.execute_fql_with_entity(&fql, &req.entity_id)?;
         Ok(Response::new(pb::CreateAccountResponse { success: true }))
     }
@@ -186,7 +209,10 @@ impl DblEntry for DblEntryService {
             }
             _ => String::new(),
         };
-        let fql = format!("GET balance(@{}, {}{}) AS result", req.account_id, req.date, dim);
+        let fql = format!(
+            "GET balance(@{}, {}{}) AS result",
+            req.account_id, req.date, dim
+        );
         let results = self.execute_fql_with_entity(&fql, &req.entity_id)?;
 
         let balance = results
@@ -297,7 +323,9 @@ impl DblEntry for DblEntryService {
         }
         let mut fql = format!(
             "CREATE JOURNAL {}, {}, '{}'",
-            req.date, req.amount, escape_fql(&req.description)
+            req.date,
+            req.amount,
+            escape_fql(&req.description)
         );
 
         if !req.dimensions.is_empty() {

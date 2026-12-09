@@ -1,9 +1,9 @@
-use std::{collections::BTreeMap, sync::Arc};
 use rust_decimal::Decimal;
+use std::{collections::BTreeMap, sync::Arc};
 use time::Date;
 
-pub mod write;
 pub mod read;
+pub mod write;
 
 #[derive(Debug, Clone, PartialEq, Hash, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,6 +83,6 @@ pub struct StatementTxn {
 #[derive(Debug, Clone, PartialEq, Hash, Eq)]
 pub struct TrialBalanceItem {
     pub account_id: Arc<str>,
-    pub account_type: AccountType,    
+    pub account_type: AccountType,
     pub balance: Decimal,
 }

@@ -73,7 +73,11 @@ mod tests {
         assert_eq!(names.len(), skills.len());
         for s in &skills {
             assert!(!s.description.is_empty(), "{} has no description", s.name);
-            assert!(s.body.starts_with('#'), "{} body should start at the heading", s.name);
+            assert!(
+                s.body.starts_with('#'),
+                "{} body should start at the heading",
+                s.name
+            );
         }
     }
 

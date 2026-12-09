@@ -117,7 +117,9 @@ pub struct FqlMetadataDto {
 
 // --- Batch FQL types ---
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Deserialize)]
 pub struct BatchFqlRequest {

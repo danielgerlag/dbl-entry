@@ -1,9 +1,15 @@
-use std::{collections::BTreeMap, sync::Arc, str::FromStr};
+use std::{collections::BTreeMap, str::FromStr, sync::Arc};
 
 use rust_decimal::{Decimal, MathematicalOps};
 use time::Date;
 
-use crate::{ast, display::format_data_value, models::DataValue, storage::{StorageError, StorageBackend}, function_registry::{FunctionRegistry, Function}};
+use crate::{
+    ast,
+    display::format_data_value,
+    function_registry::{Function, FunctionRegistry},
+    models::DataValue,
+    storage::{StorageBackend, StorageError},
+};
 
 use thiserror::Error;
 
@@ -50,32 +56,35 @@ impl MyToString for QueryVariables {
 
 #[derive(Debug, Clone)]
 pub struct ExpressionEvaluationContext {
-  effective_date: Date,
-  variables: QueryVariables,
-  entity_id: Arc<str>,
+    effective_date: Date,
+    variables: QueryVariables,
+    entity_id: Arc<str>,
 }
 
 impl ExpressionEvaluationContext {
-
-  pub fn new(effective_date: Date, variables: QueryVariables, entity_id: Arc<str>) -> ExpressionEvaluationContext {
-    ExpressionEvaluationContext {
-        effective_date,
-        variables,
-        entity_id,
+    pub fn new(
+        effective_date: Date,
+        variables: QueryVariables,
+        entity_id: Arc<str>,
+    ) -> ExpressionEvaluationContext {
+        ExpressionEvaluationContext {
+            effective_date,
+            variables,
+            entity_id,
+        }
     }
-  }
 
-  pub fn replace_variables(&mut self, new_data: QueryVariables) {
-    self.variables = new_data;
-  }
+    pub fn replace_variables(&mut self, new_data: QueryVariables) {
+        self.variables = new_data;
+    }
 
-  pub fn get_variable(&self, name: &str) -> Option<&DataValue> {
-    self.variables.get(name)
-  }
+    pub fn get_variable(&self, name: &str) -> Option<&DataValue> {
+        self.variables.get(name)
+    }
 
-  pub fn clone_variables(&self) -> QueryVariables {
-    self.variables.clone()
-  }
+    pub fn clone_variables(&self) -> QueryVariables {
+        self.variables.clone()
+    }
 
     pub fn set_effective_date(&mut self, date: Date) {
         self.effective_date = date;
@@ -96,9 +105,11 @@ pub struct ExpressionEvaluator {
 }
 
 impl ExpressionEvaluator {
-
-    pub fn new(function_registry: Arc<FunctionRegistry>, storage: Arc<dyn StorageBackend>) -> ExpressionEvaluator {
-        ExpressionEvaluator {  
+    pub fn new(
+        function_registry: Arc<FunctionRegistry>,
+        storage: Arc<dyn StorageBackend>,
+    ) -> ExpressionEvaluator {
+        ExpressionEvaluator {
             function_registry,
             storage,
         }
@@ -118,8 +129,7 @@ impl ExpressionEvaluator {
             }
             ast::Expression::VariadicExpression(expression) => {
                 self.evaluate_variadic_expression(context, expression)
-            },
-            
+            }
         }
     }
 
@@ -168,18 +178,26 @@ impl ExpressionEvaluator {
             ast::UnaryExpression::Exists(expr) => {
                 let val = self.evaluate_expression(context, expr)?;
                 DataValue::Bool(!val.is_null())
-            },
-            ast::UnaryExpression::IsNull(e) => DataValue::Bool(self.evaluate_expression(context, e)?.is_null()),
-            ast::UnaryExpression::IsNotNull(e) => DataValue::Bool(!self.evaluate_expression(context, e)?.is_null()),
+            }
+            ast::UnaryExpression::IsNull(e) => {
+                DataValue::Bool(self.evaluate_expression(context, e)?.is_null())
+            }
+            ast::UnaryExpression::IsNotNull(e) => {
+                DataValue::Bool(!self.evaluate_expression(context, e)?.is_null())
+            }
             ast::UnaryExpression::Literal(l) => match l {
                 ast::Literal::Boolean(b) => DataValue::Bool(*b),
                 ast::Literal::Text(t) => DataValue::String(t.clone()),
                 ast::Literal::Null => DataValue::Null,
                 ast::Literal::Integer(i) => DataValue::Int(*i),
-                ast::Literal::Real(r) => DataValue::Money(Decimal::from_str(r).unwrap_or(Decimal::ZERO)),
+                ast::Literal::Real(r) => {
+                    DataValue::Money(Decimal::from_str(r).unwrap_or(Decimal::ZERO))
+                }
                 ast::Literal::Date(d) => DataValue::Date(*d),
                 ast::Literal::Account(a) => DataValue::AccountId(a.clone()),
-                ast::Literal::Percentage(p) => DataValue::Percentage(Decimal::from_str(p).unwrap_or(Decimal::ZERO)),
+                ast::Literal::Percentage(p) => {
+                    DataValue::Percentage(Decimal::from_str(p).unwrap_or(Decimal::ZERO))
+                }
             },
             ast::UnaryExpression::Property { name, key } => match context.get_variable(name) {
                 Some(DataValue::Map(o)) => match o.get(key) {
@@ -204,9 +222,13 @@ impl ExpressionEvaluator {
                 DataValue::Dimension((d.id.clone(), Arc::new(value)))
             }
             ast::UnaryExpression::Rate(rate) => {
-                let val = self.storage.get_rate(context.get_entity_id(), rate.as_ref(), context.get_effective_date())?;
+                let val = self.storage.get_rate(
+                    context.get_entity_id(),
+                    rate.as_ref(),
+                    context.get_effective_date(),
+                )?;
                 DataValue::Percentage(val)
-            },
+            }
         };
         Ok(result)
     }
@@ -291,14 +313,25 @@ impl ExpressionEvaluator {
                 match (n1, n2) {
                     (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 + n2),
                     (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 + n2),
-                    (DataValue::Int(n1), DataValue::Money(n2)) => DataValue::Money(Decimal::from(n1) + n2),
-                    (DataValue::Money(n1), DataValue::Int(n2)) => DataValue::Money(n1 + Decimal::from(n2)),
+                    (DataValue::Int(n1), DataValue::Money(n2)) => {
+                        DataValue::Money(Decimal::from(n1) + n2)
+                    }
+                    (DataValue::Money(n1), DataValue::Int(n2)) => {
+                        DataValue::Money(n1 + Decimal::from(n2))
+                    }
                     //(QueryValue::Date(d1), QueryValue::Date(d2)) => QueryValue::Date(d1.add(d2)),
-
-                    (DataValue::Int(n1), DataValue::String(s2)) => DataValue::String(Arc::from(n1.to_string() + &s2)),
-                    (DataValue::String(s1), DataValue::Bool(b2)) => DataValue::String(Arc::from(s1.to_string() + &b2.to_string())),
-                    (DataValue::String(s1), DataValue::Int(n2)) => DataValue::String(Arc::from(s1.to_string() + &n2.to_string())),
-                    (DataValue::String(s1), DataValue::String(s2)) => DataValue::String(Arc::from(s1.to_string() + &s2)),
+                    (DataValue::Int(n1), DataValue::String(s2)) => {
+                        DataValue::String(Arc::from(n1.to_string() + &s2))
+                    }
+                    (DataValue::String(s1), DataValue::Bool(b2)) => {
+                        DataValue::String(Arc::from(s1.to_string() + &b2.to_string()))
+                    }
+                    (DataValue::String(s1), DataValue::Int(n2)) => {
+                        DataValue::String(Arc::from(s1.to_string() + &n2.to_string()))
+                    }
+                    (DataValue::String(s1), DataValue::String(s2)) => {
+                        DataValue::String(Arc::from(s1.to_string() + &s2))
+                    }
                     _ => DataValue::Null,
                 }
             }
@@ -308,8 +341,12 @@ impl ExpressionEvaluator {
                 match (n1, n2) {
                     (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 - n2),
                     (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 - n2),
-                    (DataValue::Int(n1), DataValue::Money(n2)) => DataValue::Money(Decimal::from(n1) - n2),
-                    (DataValue::Money(n1), DataValue::Int(n2)) => DataValue::Money(n1 - Decimal::from(n2)),
+                    (DataValue::Int(n1), DataValue::Money(n2)) => {
+                        DataValue::Money(Decimal::from(n1) - n2)
+                    }
+                    (DataValue::Money(n1), DataValue::Int(n2)) => {
+                        DataValue::Money(n1 - Decimal::from(n2))
+                    }
                     _ => DataValue::Null,
                 }
             }
@@ -319,8 +356,12 @@ impl ExpressionEvaluator {
                 match (n1, n2) {
                     (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 * n2),
                     (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 * n2),
-                    (DataValue::Int(n1), DataValue::Money(n2)) => DataValue::Money(Decimal::from(n1) * n2),
-                    (DataValue::Money(n1), DataValue::Int(n2)) => DataValue::Money(n1 * Decimal::from(n2)),
+                    (DataValue::Int(n1), DataValue::Money(n2)) => {
+                        DataValue::Money(Decimal::from(n1) * n2)
+                    }
+                    (DataValue::Money(n1), DataValue::Int(n2)) => {
+                        DataValue::Money(n1 * Decimal::from(n2))
+                    }
                     _ => DataValue::Null,
                 }
             }
@@ -330,14 +371,20 @@ impl ExpressionEvaluator {
                 // Check for division by zero
                 match &n2 {
                     DataValue::Int(v) if *v == 0 => return Err(EvaluationError::DivideByZero),
-                    DataValue::Money(v) if v.is_zero() => return Err(EvaluationError::DivideByZero),
+                    DataValue::Money(v) if v.is_zero() => {
+                        return Err(EvaluationError::DivideByZero)
+                    }
                     _ => {}
                 }
                 match (n1, n2) {
                     (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 / n2),
                     (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 / n2),
-                    (DataValue::Int(n1), DataValue::Money(n2)) => DataValue::Money(Decimal::from(n1) / n2),
-                    (DataValue::Money(n1), DataValue::Int(n2)) => DataValue::Money(n1 / Decimal::from(n2)),
+                    (DataValue::Int(n1), DataValue::Money(n2)) => {
+                        DataValue::Money(Decimal::from(n1) / n2)
+                    }
+                    (DataValue::Money(n1), DataValue::Int(n2)) => {
+                        DataValue::Money(n1 / Decimal::from(n2))
+                    }
                     _ => DataValue::Null,
                 }
             }
@@ -346,24 +393,30 @@ impl ExpressionEvaluator {
                 match self.evaluate_expression(context, e2)? {
                     DataValue::List(a) => DataValue::Bool(a.contains(&e1)),
                     _ => return Err(EvaluationError::InvalidType),
-                }                
-            },
+                }
+            }
             ast::BinaryExpression::Modulo(e1, e2) => {
                 let n1 = self.evaluate_expression(context, e1)?;
                 let n2 = self.evaluate_expression(context, e2)?;
                 match &n2 {
                     DataValue::Int(v) if *v == 0 => return Err(EvaluationError::DivideByZero),
-                    DataValue::Money(v) if v.is_zero() => return Err(EvaluationError::DivideByZero),
+                    DataValue::Money(v) if v.is_zero() => {
+                        return Err(EvaluationError::DivideByZero)
+                    }
                     _ => {}
                 }
                 match (n1, n2) {
                     (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 % n2),
                     (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 % n2),
-                    (DataValue::Int(n1), DataValue::Money(n2)) => DataValue::Money(Decimal::from(n1) % n2),
-                    (DataValue::Money(n1), DataValue::Int(n2)) => DataValue::Money(n1 % Decimal::from(n2)),
+                    (DataValue::Int(n1), DataValue::Money(n2)) => {
+                        DataValue::Money(Decimal::from(n1) % n2)
+                    }
+                    (DataValue::Money(n1), DataValue::Int(n2)) => {
+                        DataValue::Money(n1 % Decimal::from(n2))
+                    }
                     _ => DataValue::Null,
                 }
-            },
+            }
             ast::BinaryExpression::Exponent(e1, e2) => {
                 let n1 = self.evaluate_expression(context, e1)?;
                 let n2 = self.evaluate_expression(context, e2)?;
@@ -373,44 +426,46 @@ impl ExpressionEvaluator {
                             DataValue::Int(n1.pow(n2 as u32))
                         } else {
                             // Use Decimal to avoid f64 precision loss
-                            Decimal::from(n1).checked_powd(Decimal::from(n2))
+                            Decimal::from(n1)
+                                .checked_powd(Decimal::from(n2))
                                 .map(DataValue::Money)
                                 .unwrap_or(DataValue::Null)
                         }
-                    },
-                    (DataValue::Money(n1), DataValue::Int(n2)) => {
-                        n1.checked_powd(Decimal::from(n2))
-                            .map(DataValue::Money)
-                            .unwrap_or(DataValue::Null)
-                    },
-                    (DataValue::Int(n1), DataValue::Money(n2)) => {
-                        Decimal::from(n1).checked_powd(n2)
-                            .map(DataValue::Money)
-                            .unwrap_or(DataValue::Null)
-                    },
-                    (DataValue::Money(n1), DataValue::Money(n2)) => {
-                        n1.checked_powd(n2)
-                            .map(DataValue::Money)
-                            .unwrap_or(DataValue::Null)
-                    },
+                    }
+                    (DataValue::Money(n1), DataValue::Int(n2)) => n1
+                        .checked_powd(Decimal::from(n2))
+                        .map(DataValue::Money)
+                        .unwrap_or(DataValue::Null),
+                    (DataValue::Int(n1), DataValue::Money(n2)) => Decimal::from(n1)
+                        .checked_powd(n2)
+                        .map(DataValue::Money)
+                        .unwrap_or(DataValue::Null),
+                    (DataValue::Money(n1), DataValue::Money(n2)) => n1
+                        .checked_powd(n2)
+                        .map(DataValue::Money)
+                        .unwrap_or(DataValue::Null),
                     _ => DataValue::Null,
                 }
-            },
+            }
         };
         Ok(result)
     }
 
-    fn evaluate_variadic_expression(&self, context: &ExpressionEvaluationContext, expression: &ast::VariadicExpression) -> Result<DataValue, EvaluationError> {
+    fn evaluate_variadic_expression(
+        &self,
+        context: &ExpressionEvaluationContext,
+        expression: &ast::VariadicExpression,
+    ) -> Result<DataValue, EvaluationError> {
         match expression {
             ast::VariadicExpression::FunctionExpression(func) => {
                 self.evaluate_function_expression(context, func)
-            },
+            }
             ast::VariadicExpression::CaseExpression(case) => {
                 self.evaluate_case_expression(context, case)
-            },
+            }
             ast::VariadicExpression::ListExpression(list) => {
                 self.evaluate_list_expression(context, list)
-            },
+            }
         }
     }
 
@@ -423,7 +478,7 @@ impl ExpressionEvaluator {
         for arg in &expression.args {
             values.push(self.evaluate_expression(context, arg)?);
         }
-        
+
         let result = match self.function_registry.get_function(&expression.name) {
             Some(function) => match function.as_ref() {
                 Function::Scalar(scalar) => scalar.call(context, values)?,
@@ -471,12 +526,16 @@ impl ExpressionEvaluator {
         }
     }
 
-    fn evaluate_list_expression(&self, context: &ExpressionEvaluationContext, expression: &ast::ListExpression) -> Result<DataValue, EvaluationError> {
+    fn evaluate_list_expression(
+        &self,
+        context: &ExpressionEvaluationContext,
+        expression: &ast::ListExpression,
+    ) -> Result<DataValue, EvaluationError> {
         let mut result = Vec::new();
         for e in &expression.elements {
             result.push(self.evaluate_expression(context, e)?);
         }
-        
+
         Ok(DataValue::List(result))
     }
 }

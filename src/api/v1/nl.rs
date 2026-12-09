@@ -1,24 +1,20 @@
-use axum::{
-    http::StatusCode,
-    response::IntoResponse,
-    Json,
-};
+use axum::{http::StatusCode, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "nl")]
-use std::sync::Arc;
-#[cfg(feature = "nl")]
-use axum::{extract::State, Extension};
+use super::schema::SchemaState;
 #[cfg(feature = "nl")]
 use crate::{
-    display::format_execution_result,
     config::NlConfig,
+    display::format_execution_result,
     evaluator::QueryVariables,
     lexer,
     statement_executor::{ExecutionContext, StatementExecutor},
 };
 #[cfg(feature = "nl")]
-use super::schema::SchemaState;
+use axum::{extract::State, Extension};
+#[cfg(feature = "nl")]
+use std::sync::Arc;
 
 #[cfg(feature = "nl")]
 const FQL_REFERENCE: &str = include_str!("../../../docs/ai/fql-reference.md");
@@ -287,9 +283,7 @@ async fn call_llm(
                 "https://api.openai.com/v1/chat/completions".to_string()
             };
 
-            let mut req = client
-                .post(&url)
-                .header("Content-Type", "application/json");
+            let mut req = client.post(&url).header("Content-Type", "application/json");
 
             if config.provider == "azure_openai" {
                 req = req.header("api-key", &config.api_key);
