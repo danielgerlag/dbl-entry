@@ -95,6 +95,7 @@ if __name__ == "__main__":
         else:
             if model not in baseline:
                 print(f"\n== {model}: no baseline yet; run with --update-baseline")
+                failed = True
                 continue
             failed |= compare(model, current, baseline[model], a.margin)
 

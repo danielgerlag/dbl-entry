@@ -1,10 +1,12 @@
 """Minimal synchronous MCP stdio client for the DblEntry server."""
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 _exe = "dblentry.exe" if (ROOT / "target" / "debug" / "dblentry.exe").exists() else "dblentry"
+NO_CONFIG = Path(tempfile.gettempdir()) / "dblentry-evals-no-such-config.toml"
 DEFAULT_EXE = ROOT / "target" / "debug" / _exe
 
 
@@ -13,7 +15,9 @@ class McpClient:
 
     def __init__(self, exe=DEFAULT_EXE):
         self._p = subprocess.Popen(
-            [str(exe), "--mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            # Point --config at a file that does not exist so a local dblentry.toml
+            # can never switch the episode to a persistent backend.
+            [str(exe), "--mcp", "--config", str(NO_CONFIG)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
         )
         self._n = 0

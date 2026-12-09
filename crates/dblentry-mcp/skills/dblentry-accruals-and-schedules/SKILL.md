@@ -61,4 +61,4 @@ DISTRIBUTE 12000
 2. Post the underlying journal (loan issued, cash received).
 3. Run `ACCRUE` or `DISTRIBUTE`.
 4. Verify with `get_trial_balance` and `get_statement`; report the generated amounts.
-5. If a statement fails, fix and resend only that statement; do not re-post journals or schedules that already succeeded (the ledger is append-only).
+5. If a statement fails, a batch sent in one `execute_fql` call is rolled back as a whole: fix it and resend the corrected whole batch, but do not repeat earlier calls that succeeded. If you used explicit commits, check the ledger before retrying (the ledger is append-only).

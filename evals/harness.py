@@ -1,5 +1,6 @@
 """Agent episode runner: a tool-calling LLM loop against a fresh `dblentry --mcp` ledger."""
 import json
+import re
 from dataclasses import dataclass
 
 from llm import AGENT_MODEL, complete
@@ -56,9 +57,12 @@ def grade(client, task: Task, answer: str):
         passed += ok
         if not ok:
             failures.append(desc)
+    normalized = answer.replace(",", "")
     for needle in task.answer_contains:
         total += 1
-        if needle in answer.replace(",", ""):
+        # whole signed number only: not part of a longer number, not negated
+        pattern = rf"(?<![\d.\-]){re.escape(needle)}(?!\d|\.\d)"
+        if re.search(pattern, normalized):
             passed += 1
         else:
             failures.append(f"final answer should mention {needle}")

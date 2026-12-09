@@ -82,4 +82,4 @@ All accept an optional dimension filter, e.g. `units(@stock_aapl, 2024-08-01, Se
 2. Make sure the price rate has a value on or before the date you value at.
 3. Post buys, sells and splits in date order.
 4. Report units, market value and gains from the position queries rather than computing them yourself.
-5. If a statement fails, fix and resend only that statement; do not re-post journals or schedules that already succeeded (the ledger is append-only).
+5. If a statement fails, a batch sent in one `execute_fql` call is rolled back as a whole: fix it and resend the corrected whole batch, but do not repeat earlier calls that succeeded. If you used explicit commits, check the ledger before retrying (the ledger is append-only).
