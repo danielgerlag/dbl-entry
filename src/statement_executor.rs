@@ -88,6 +88,59 @@ pub struct StatementExecutor {
     storage: Arc<dyn StorageBackend>,
 }
 
+/// Unwind-safe RAII guard for script-owned transaction frames.
+/// Rolls back all frames pushed above `entry_depth` on early error return,
+/// failed commit, or panic unwinding so backend transactions and `TxGate`
+/// ownership are never leaked.
+struct ScriptTxGuard<'a> {
+    storage: &'a dyn StorageBackend,
+    context: &'a mut ExecutionContext,
+    entry_depth: usize,
+    committed: bool,
+}
+
+impl<'a> ScriptTxGuard<'a> {
+    fn begin(
+        storage: &'a dyn StorageBackend,
+        context: &'a mut ExecutionContext,
+    ) -> Result<Self, EvaluationError> {
+        let entry_depth = context.tx_stack.len();
+        let tx_id = storage.begin_transaction()?;
+        context.push_tx(tx_id);
+        Ok(Self {
+            storage,
+            context,
+            entry_depth,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), EvaluationError> {
+        while self.context.tx_stack.len() > self.entry_depth {
+            if let Some(&tx_id) = self.context.tx_stack.last() {
+                // Keep tx_id on tx_stack until commit succeeds so Drop rolls it
+                // back while transaction ownership is still retained.
+                self.storage.commit_transaction(tx_id)?;
+                self.context.pop_tx();
+            }
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ScriptTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            while self.context.tx_stack.len() > self.entry_depth {
+                if let Some(tx_id) = self.context.pop_tx() {
+                    let _ = self.storage.rollback_transaction(tx_id);
+                }
+            }
+        }
+    }
+}
+
 impl StatementExecutor {
     pub fn new(expression_evaluator: Arc<ExpressionEvaluator>, storage: Arc<dyn StorageBackend>) -> Self {
         Self {
@@ -140,8 +193,9 @@ impl StatementExecutor {
                 ExecutionResult::new()
             },
             Statement::Commit => {
-                if let Some(tx_id) = context.pop_tx() {
+                if let Some(&tx_id) = context.tx_stack.last() {
                     self.storage.commit_transaction(tx_id)?;
+                    context.pop_tx();
                 }
                 ExecutionResult::new()
             },
@@ -154,52 +208,35 @@ impl StatementExecutor {
         })
     }
 
-    fn rollback_to_depth(&self, context: &mut ExecutionContext, target_depth: usize) {
-        while context.tx_stack.len() > target_depth {
-            if let Some(tx_id) = context.pop_tx() {
-                let _ = self.storage.rollback_transaction(tx_id);
-            }
-        }
-    }
-
-    fn commit_to_depth(
+    fn execute_script_statements(
         &self,
-        context: &mut ExecutionContext,
-        target_depth: usize,
-    ) -> Result<(), EvaluationError> {
-        while context.tx_stack.len() > target_depth {
-            if let Some(tx_id) = context.pop_tx() {
-                if let Err(e) = self.storage.commit_transaction(tx_id) {
-                    let _ = self.storage.rollback_transaction(tx_id);
-                    self.rollback_to_depth(context, target_depth);
-                    return Err(EvaluationError::StorageError(e));
-                }
+        guard: &mut ScriptTxGuard<'_>,
+        statements: &[Statement],
+    ) -> Result<Vec<ExecutionResult>, EvaluationError> {
+        let mut results = Vec::new();
+        for statement in statements {
+            if matches!(statement, Statement::Commit | Statement::Rollback)
+                && guard.context.tx_stack.len() <= guard.entry_depth + 1
+            {
+                return Err(EvaluationError::StorageError(
+                    crate::storage::StorageError::NoActiveTransaction,
+                ));
             }
+            let result = self.execute(guard.context, statement)?;
+            results.push(result);
         }
-        Ok(())
+        Ok(results)
     }
 
     /// Execute a batch of statements within an implicit outer transaction.
     /// Explicit `BEGIN`/`COMMIT`/`ROLLBACK` statements inside the script operate
-    /// as nested savepoints. On any error, all open savepoints and the outer
-    /// transaction are rolled back atomically.
+    /// as nested savepoints; unmatched `COMMIT`/`ROLLBACK` targeting the implicit
+    /// outer transaction is rejected. On any error or panic unwind, all open
+    /// savepoints and the outer transaction are rolled back atomically.
     pub fn execute_script(&self, context: &mut ExecutionContext, statements: &[Statement]) -> Result<Vec<ExecutionResult>, EvaluationError> {
-        let entry_depth = context.tx_stack.len();
-        let tx_id = self.storage.begin_transaction()?;
-        context.push_tx(tx_id);
-
-        let mut results = Vec::new();
-        for statement in statements {
-            match self.execute(context, statement) {
-                Ok(result) => results.push(result),
-                Err(e) => {
-                    self.rollback_to_depth(context, entry_depth);
-                    return Err(e);
-                }
-            }
-        }
-
-        self.commit_to_depth(context, entry_depth)?;
+        let mut guard = ScriptTxGuard::begin(self.storage.as_ref(), context)?;
+        let results = self.execute_script_statements(&mut guard, statements)?;
+        guard.commit()?;
         Ok(results)
     }
 
@@ -208,9 +245,9 @@ impl StatementExecutor {
     /// `specs/tla/CrashSafeIdempotency.tla`).
     ///
     /// If the fencing token is stale (e.g., the worker stalled past its lease
-    /// and a peer reclaimed the key), the entire script is rolled back cleanly
-    /// and `EvaluationError::StorageError(StorageError::StaleFencingToken)` is
-    /// returned without posting any duplicate journals.
+    /// and a peer reclaimed the key), or if an unmatched `COMMIT`/`ROLLBACK` or
+    /// panic occurs, the entire script is rolled back cleanly without posting
+    /// any duplicate journals.
     pub fn execute_script_fenced<F>(
         &self,
         context: &mut ExecutionContext,
@@ -223,35 +260,20 @@ impl StatementExecutor {
     where
         F: FnOnce(&[ExecutionResult]) -> (String, u16),
     {
-        let entry_depth = context.tx_stack.len();
-        let tx_id = self.storage.begin_transaction()?;
-        context.push_tx(tx_id);
-
-        let mut results = Vec::new();
-        for statement in statements {
-            match self.execute(context, statement) {
-                Ok(result) => results.push(result),
-                Err(e) => {
-                    self.rollback_to_depth(context, entry_depth);
-                    return Err(e);
-                }
-            }
-        }
+        let mut guard = ScriptTxGuard::begin(self.storage.as_ref(), context)?;
+        let results = self.execute_script_statements(&mut guard, statements)?;
 
         let (response_body, status_code) = build_response(&results);
 
-        if let Err(e) = self.storage.complete_idempotency_key(
+        self.storage.complete_idempotency_key(
             idempotency_key,
             fencing_token,
             &response_body,
             status_code,
             now_ms,
-        ) {
-            self.rollback_to_depth(context, entry_depth);
-            return Err(EvaluationError::StorageError(e));
-        }
+        )?;
 
-        self.commit_to_depth(context, entry_depth)?;
+        guard.commit()?;
         Ok((results, response_body, status_code))
     }
 

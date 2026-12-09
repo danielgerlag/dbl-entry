@@ -23,7 +23,10 @@ use time::{Date, Month};
 
 fn build_executor(storage: Arc<dyn StorageBackend>) -> Arc<StatementExecutor> {
     let registry = FunctionRegistry::new();
-    registry.register_function("balance", Function::Scalar(Arc::new(Balance::new(storage.clone()))));
+    registry.register_function(
+        "balance",
+        Function::Scalar(Arc::new(Balance::new(storage.clone()))),
+    );
     registry.register_function(
         "statement",
         Function::Scalar(Arc::new(Statement::new(storage.clone()))),
@@ -32,7 +35,10 @@ fn build_executor(storage: Arc<dyn StorageBackend>) -> Arc<StatementExecutor> {
         "trial_balance",
         Function::Scalar(Arc::new(TrialBalance::new(storage.clone()))),
     );
-    let evaluator = Arc::new(ExpressionEvaluator::new(Arc::new(registry), storage.clone()));
+    let evaluator = Arc::new(ExpressionEvaluator::new(
+        Arc::new(registry),
+        storage.clone(),
+    ));
     Arc::new(StatementExecutor::new(evaluator, storage))
 }
 
@@ -271,7 +277,10 @@ fn verify_idempotency_concurrent_duplicates(storage: Arc<dyn StorageBackend>) {
 
     let outcomes: Vec<&str> = handles.into_iter().map(|h| h.join().unwrap()).collect();
     let claimed_count = outcomes.iter().filter(|&&o| o == "claimed").count();
-    assert_eq!(claimed_count, 1, "exactly one worker must claim and execute");
+    assert_eq!(
+        claimed_count, 1,
+        "exactly one worker must claim and execute"
+    );
     assert_eq!(
         get_balance(&exec, "bank"),
         Decimal::from(250),
@@ -408,7 +417,8 @@ async fn test_http_v1_idempotency_text_and_errors_never_stranded() {
     // Non-JSON (text mode) request with Idempotency-Key must complete and replay as 208
     let mut text_headers = HeaderMap::new();
     text_headers.insert("Idempotency-Key", HeaderValue::from_static("text-key-1"));
-    let query = "CREATE JOURNAL 2024-03-01, 75, 'TextMode' DEBIT @bank, CREDIT @equity;".to_string();
+    let query =
+        "CREATE JOURNAL 2024-03-01, 75, 'TextMode' DEBIT @bank, CREDIT @equity;".to_string();
 
     let resp1 = fql_handler_v1(State(exec.clone()), text_headers.clone(), query.clone())
         .await
@@ -440,10 +450,8 @@ async fn test_http_v1_idempotency_text_and_errors_never_stranded() {
 
 #[test]
 fn test_sqlite_idempotency_persists_across_reopen() {
-    let db_path = std::env::temp_dir().join(format!(
-        "dblentry_idem_persist_{}.db",
-        uuid::Uuid::new_v4()
-    ));
+    let db_path =
+        std::env::temp_dir().join(format!("dblentry_idem_persist_{}.db", uuid::Uuid::new_v4()));
     let db_path_str = db_path.to_str().unwrap().to_string();
 
     // Process 1: create accounts, claim key, commit journal + idempotency atomically, then drop.
@@ -535,7 +543,9 @@ fn run_traced_tx_workload(storage: Arc<dyn StorageBackend>) -> String {
             session: "s1".into(),
         });
 
-        let stmts1 = lexer::parse("CREATE JOURNAL 2024-01-01, 10, 's1-inv' DEBIT @bank, CREDIT @equity;").unwrap();
+        let stmts1 =
+            lexer::parse("CREATE JOURNAL 2024-01-01, 10, 's1-inv' DEBIT @bank, CREDIT @equity;")
+                .unwrap();
         exec.execute(&mut ctx, &stmts1[0]).unwrap();
         rec.record(TxTraceEvent::PostJournal {
             session: "s1".into(),
@@ -550,7 +560,9 @@ fn run_traced_tx_workload(storage: Arc<dyn StorageBackend>) -> String {
             session: "s1".into(),
         });
 
-        let stmts2 = lexer::parse("CREATE JOURNAL 2024-01-02, 5, 's1-undo' DEBIT @loans, CREDIT @bank;").unwrap();
+        let stmts2 =
+            lexer::parse("CREATE JOURNAL 2024-01-02, 5, 's1-undo' DEBIT @loans, CREDIT @bank;")
+                .unwrap();
         exec.execute(&mut ctx, &stmts2[0]).unwrap();
         rec.record(TxTraceEvent::PostJournal {
             session: "s1".into(),
@@ -565,13 +577,19 @@ fn run_traced_tx_workload(storage: Arc<dyn StorageBackend>) -> String {
             session: "s1".into(),
         });
 
-        let _bal = exec
+        let bal = exec
             .storage()
-            .get_balance("default", "bank", Date::from_calendar_date(2024, Month::December, 31).unwrap(), None)
+            .get_balance(
+                "default",
+                "bank",
+                Date::from_calendar_date(2024, Month::December, 31).unwrap(),
+                None,
+            )
             .unwrap();
         rec.record(TxTraceEvent::ReadBalance {
             session: "s1".into(),
             account: "bank".into(),
+            observed: bal.to_string().parse::<i64>().unwrap(),
         });
 
         let outer_pop = ctx.pop_tx().unwrap();
@@ -596,7 +614,9 @@ fn run_traced_tx_workload(storage: Arc<dyn StorageBackend>) -> String {
             session: "s2".into(),
         });
 
-        let stmts = lexer::parse("CREATE JOURNAL 2024-01-03, 4, 's2-loan' DEBIT @loans, CREDIT @bank;").unwrap();
+        let stmts =
+            lexer::parse("CREATE JOURNAL 2024-01-03, 4, 's2-loan' DEBIT @loans, CREDIT @bank;")
+                .unwrap();
         exec.execute(&mut ctx, &stmts[0]).unwrap();
         rec.record(TxTraceEvent::PostJournal {
             session: "s2".into(),
@@ -612,7 +632,8 @@ fn run_traced_tx_workload(storage: Arc<dyn StorageBackend>) -> String {
         });
 
         // Outer failure rolls back everything s2 wrote
-        let bad = lexer::parse("CREATE JOURNAL 2024-01-04, 1, 'bad' DEBIT @missing, CREDIT @bank;").unwrap();
+        let bad = lexer::parse("CREATE JOURNAL 2024-01-04, 1, 'bad' DEBIT @missing, CREDIT @bank;")
+            .unwrap();
         assert!(exec.execute(&mut ctx, &bad[0]).is_err());
         let outer_pop = ctx.pop_tx().unwrap();
         exec.storage().rollback_transaction(outer_pop).unwrap();
@@ -630,16 +651,24 @@ fn run_traced_tx_workload(storage: Arc<dyn StorageBackend>) -> String {
             session: "s3".into(),
         });
 
-        let _bal = exec
+        let bal = exec
             .storage()
-            .get_balance("default", "bank", Date::from_calendar_date(2024, Month::December, 31).unwrap(), None)
+            .get_balance(
+                "default",
+                "bank",
+                Date::from_calendar_date(2024, Month::December, 31).unwrap(),
+                None,
+            )
             .unwrap();
         rec.record(TxTraceEvent::ReadBalance {
             session: "s3".into(),
             account: "bank".into(),
+            observed: bal.to_string().parse::<i64>().unwrap(),
         });
 
-        let stmts = lexer::parse("CREATE JOURNAL 2024-01-05, 4, 's3-loan' DEBIT @loans, CREDIT @bank;").unwrap();
+        let stmts =
+            lexer::parse("CREATE JOURNAL 2024-01-05, 4, 's3-loan' DEBIT @loans, CREDIT @bank;")
+                .unwrap();
         exec.execute(&mut ctx, &stmts[0]).unwrap();
         rec.record(TxTraceEvent::PostJournal {
             session: "s3".into(),
@@ -659,15 +688,24 @@ fn run_traced_tx_workload(storage: Arc<dyn StorageBackend>) -> String {
     let mut final_ledger = BTreeMap::new();
     final_ledger.insert(
         "bank".to_string(),
-        get_balance(&exec, "bank").to_string().parse::<i64>().unwrap(),
+        get_balance(&exec, "bank")
+            .to_string()
+            .parse::<i64>()
+            .unwrap(),
     );
     final_ledger.insert(
         "loans".to_string(),
-        get_balance(&exec, "loans").to_string().parse::<i64>().unwrap(),
+        get_balance(&exec, "loans")
+            .to_string()
+            .parse::<i64>()
+            .unwrap(),
     );
     final_ledger.insert(
         "equity".to_string(),
-        -get_balance(&exec, "equity").to_string().parse::<i64>().unwrap(),
+        -get_balance(&exec, "equity")
+            .to_string()
+            .parse::<i64>()
+            .unwrap(),
     );
 
     assert_eq!(final_ledger["bank"], 6);
@@ -686,10 +724,15 @@ fn run_traced_idem_workload(storage: Arc<dyn StorageBackend>) -> String {
     .unwrap();
 
     let rec = IdemTraceRecorder::new();
-    let stmts = lexer::parse("CREATE JOURNAL 2024-01-01, 1, 'Idem' DEBIT @bank, CREDIT @equity;").unwrap();
+    let stmts =
+        lexer::parse("CREATE JOURNAL 2024-01-01, 1, 'Idem' DEBIT @bank, CREDIT @equity;").unwrap();
 
     // Key k1: w1 claims -> stalls past lease -> w2 reclaims -> stale w1 fails fencing -> w2 commits -> replay hit
-    let tok1 = match exec.storage().claim_idempotency_key("k1", 5_000, 86_400_000, 1_000).unwrap() {
+    let tok1 = match exec
+        .storage()
+        .claim_idempotency_key("k1", 5_000, 86_400_000, 1_000)
+        .unwrap()
+    {
         IdempotencyClaim::Claimed { token } => token,
         other => panic!("expected Claimed, got {other:?}"),
     };
@@ -700,7 +743,9 @@ fn run_traced_idem_workload(storage: Arc<dyn StorageBackend>) -> String {
 
     // Live duplicate rejected (409)
     assert_eq!(
-        exec.storage().claim_idempotency_key("k1", 5_000, 86_400_000, 2_000).unwrap(),
+        exec.storage()
+            .claim_idempotency_key("k1", 5_000, 86_400_000, 2_000)
+            .unwrap(),
         IdempotencyClaim::InFlight
     );
     rec.record(IdemTraceEvent::ReceiveRequest {
@@ -711,7 +756,11 @@ fn run_traced_idem_workload(storage: Arc<dyn StorageBackend>) -> String {
     // Premature lease expiry while w1 is still alive (t advances to 7_000)
     rec.record(IdemTraceEvent::ExpireSlowLease { key: "k1".into() });
 
-    let tok2 = match exec.storage().claim_idempotency_key("k1", 5_000, 86_400_000, 7_000).unwrap() {
+    let tok2 = match exec
+        .storage()
+        .claim_idempotency_key("k1", 5_000, 86_400_000, 7_000)
+        .unwrap()
+    {
         IdempotencyClaim::Claimed { token } => token,
         other => panic!("expected reclaim, got {other:?}"),
     };
@@ -727,7 +776,9 @@ fn run_traced_idem_workload(storage: Arc<dyn StorageBackend>) -> String {
     });
     assert!(matches!(
         stale_res,
-        Err(EvaluationError::StorageError(StorageError::StaleFencingToken(_)))
+        Err(EvaluationError::StorageError(
+            StorageError::StaleFencingToken(_)
+        ))
     ));
     rec.record(IdemTraceEvent::CommitSuccess {
         worker: "w1".into(),
@@ -748,7 +799,9 @@ fn run_traced_idem_workload(storage: Arc<dyn StorageBackend>) -> String {
 
     // Cached replay hit for k1
     assert!(matches!(
-        exec.storage().claim_idempotency_key("k1", 5_000, 86_400_000, 7_500).unwrap(),
+        exec.storage()
+            .claim_idempotency_key("k1", 5_000, 86_400_000, 7_500)
+            .unwrap(),
         IdempotencyClaim::Cached { .. }
     ));
     rec.record(IdemTraceEvent::ReceiveRequest {
@@ -757,7 +810,11 @@ fn run_traced_idem_workload(storage: Arc<dyn StorageBackend>) -> String {
     });
 
     // Key k2: w1 claims -> crashes -> lease expires -> w2 reclaims -> deterministic error completes
-    let _tok3 = match exec.storage().claim_idempotency_key("k2", 5_000, 86_400_000, 8_000).unwrap() {
+    let _tok3 = match exec
+        .storage()
+        .claim_idempotency_key("k2", 5_000, 86_400_000, 8_000)
+        .unwrap()
+    {
         IdempotencyClaim::Claimed { token } => token,
         other => panic!("expected Claimed, got {other:?}"),
     };
@@ -770,7 +827,11 @@ fn run_traced_idem_workload(storage: Arc<dyn StorageBackend>) -> String {
     });
     rec.record(IdemTraceEvent::ExpireCrashedLease { key: "k2".into() });
 
-    let tok4 = match exec.storage().claim_idempotency_key("k2", 5_000, 86_400_000, 14_000).unwrap() {
+    let tok4 = match exec
+        .storage()
+        .claim_idempotency_key("k2", 5_000, 86_400_000, 14_000)
+        .unwrap()
+    {
         IdempotencyClaim::Claimed { token } => token,
         other => panic!("expected Claimed after crash lease expiry, got {other:?}"),
     };
@@ -799,7 +860,11 @@ fn run_traced_idem_workload(storage: Arc<dyn StorageBackend>) -> String {
     rec.to_tla_module("IdemTraceData", observed_journal_count)
 }
 
-fn emit_traces_for_backend(name: &str, tx_storage: Arc<dyn StorageBackend>, idem_storage: Arc<dyn StorageBackend>) {
+fn emit_traces_for_backend(
+    name: &str,
+    tx_storage: Arc<dyn StorageBackend>,
+    idem_storage: Arc<dyn StorageBackend>,
+) {
     let tx_tla = run_traced_tx_workload(tx_storage);
     let idem_tla = run_traced_idem_workload(idem_storage);
 
@@ -831,4 +896,230 @@ fn test_emit_tla_traces_sqlite() {
         Arc::new(SqliteStorage::new(":memory:").unwrap()),
         Arc::new(SqliteStorage::new(":memory:").unwrap()),
     );
+}
+
+// ============================================================================
+// 5. Regression tests for review findings (panic unwind, unmatched tx control,
+//    multi-connection SQLite atomic claims)
+// ============================================================================
+
+fn verify_script_panic_rolls_back_and_releases_gate(storage: Arc<dyn StorageBackend>) {
+    let exec = build_executor(storage);
+    run_fql(
+        &exec,
+        "CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY;",
+    )
+    .unwrap();
+
+    // Trigger integer division overflow panic inside a script after writing a journal.
+    let exec_for_panic = exec.clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = run_fql(
+            &exec_for_panic,
+            "CREATE JOURNAL 2024-01-01, 500, 'BeforePanic' DEBIT @bank, CREDIT @equity;
+             GET -9223372036854775808 / -1 AS bad;",
+        );
+    }));
+    assert!(panicked.is_err(), "expected integer overflow panic");
+
+    // Another thread must NOT deadlock on TxGate, and the journal must be rolled back.
+    let exec_peer = exec.clone();
+    let peer_bal = thread::spawn(move || {
+        run_fql(
+            &exec_peer,
+            "CREATE JOURNAL 2024-01-02, 25, 'AfterPanic' DEBIT @bank, CREDIT @equity;",
+        )
+        .unwrap();
+        get_balance(&exec_peer, "bank")
+    })
+    .join()
+    .expect("peer thread must not deadlock or panic");
+
+    assert_eq!(
+        peer_bal,
+        Decimal::from(25),
+        "panicked script write must be rolled back"
+    );
+    assert_trial_balance_zero_sum(&exec);
+}
+
+#[test]
+fn test_script_panic_rolls_back_and_releases_gate_memory() {
+    verify_script_panic_rolls_back_and_releases_gate(Arc::new(InMemoryStorage::new()));
+}
+
+#[test]
+fn test_script_panic_rolls_back_and_releases_gate_sqlite() {
+    verify_script_panic_rolls_back_and_releases_gate(Arc::new(
+        SqliteStorage::new(":memory:").unwrap(),
+    ));
+}
+
+fn verify_unmatched_commit_rollback_rejected(storage: Arc<dyn StorageBackend>) {
+    let exec = build_executor(storage);
+    run_fql(
+        &exec,
+        "CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY;",
+    )
+    .unwrap();
+
+    // Unmatched COMMIT inside execute_script must error and roll back earlier writes.
+    let err = run_fql(
+        &exec,
+        "CREATE JOURNAL 2024-01-01, 100, 'Sneaky' DEBIT @bank, CREDIT @equity;
+         COMMIT;",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        EvaluationError::StorageError(StorageError::NoActiveTransaction)
+    ));
+    assert_eq!(
+        get_balance(&exec, "bank"),
+        Decimal::ZERO,
+        "unmatched COMMIT must not persist writes"
+    );
+
+    // Unmatched ROLLBACK inside execute_script must also error and roll back earlier writes.
+    let err = run_fql(
+        &exec,
+        "CREATE JOURNAL 2024-01-01, 100, 'SneakyRb' DEBIT @bank, CREDIT @equity;
+         ROLLBACK;",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        EvaluationError::StorageError(StorageError::NoActiveTransaction)
+    ));
+    assert_eq!(get_balance(&exec, "bank"), Decimal::ZERO);
+
+    // Unmatched COMMIT inside execute_script_fenced with a stale token must NEVER persist.
+    let tok1 = match exec
+        .storage()
+        .claim_idempotency_key("fenced-unmatched", 5_000, 86_400_000, 1_000)
+        .unwrap()
+    {
+        IdempotencyClaim::Claimed { token } => token,
+        other => panic!("expected Claimed, got {other:?}"),
+    };
+    let _tok2 = match exec
+        .storage()
+        .claim_idempotency_key("fenced-unmatched", 5_000, 86_400_000, 10_000)
+        .unwrap()
+    {
+        IdempotencyClaim::Claimed { token } => token,
+        other => panic!("expected reclaim, got {other:?}"),
+    };
+
+    let stmts = lexer::parse(
+        "CREATE JOURNAL 2024-01-01, 300, 'StaleUnmatched' DEBIT @bank, CREDIT @equity;
+         COMMIT;",
+    )
+    .unwrap();
+    let mut ctx = new_ctx();
+    assert!(exec
+        .execute_script_fenced(&mut ctx, &stmts, "fenced-unmatched", tok1, 10_100, |_| (
+            "ok".to_string(),
+            200
+        ))
+        .is_err());
+    assert_eq!(
+        get_balance(&exec, "bank"),
+        Decimal::ZERO,
+        "stale fenced worker with unmatched COMMIT must not persist writes"
+    );
+}
+
+#[test]
+fn test_unmatched_commit_rollback_rejected_memory() {
+    verify_unmatched_commit_rollback_rejected(Arc::new(InMemoryStorage::new()));
+}
+
+#[test]
+fn test_unmatched_commit_rollback_rejected_sqlite() {
+    verify_unmatched_commit_rollback_rejected(Arc::new(SqliteStorage::new(":memory:").unwrap()));
+}
+
+#[test]
+fn test_sqlite_multi_connection_atomic_idempotency_claim() {
+    let db_path = std::env::temp_dir().join(format!(
+        "dblentry_multi_conn_idem_{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let db_path_str = db_path.to_str().unwrap().to_string();
+
+    // Bootstrap schema & accounts via initial connection.
+    {
+        let storage = Arc::new(SqliteStorage::new(&db_path_str).unwrap());
+        let exec = build_executor(storage);
+        run_fql(
+            &exec,
+            "CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY;",
+        )
+        .unwrap();
+    }
+
+    // Open 6 independent SqliteStorage connections to the same file and race on one key.
+    let conn_count = 6;
+    let barrier = Arc::new(Barrier::new(conn_count));
+    let mut handles = Vec::new();
+    for _ in 0..conn_count {
+        let path = db_path_str.clone();
+        let barrier = barrier.clone();
+        handles.push(thread::spawn(move || {
+            let storage = Arc::new(SqliteStorage::new(&path).unwrap());
+            let exec = build_executor(storage);
+            barrier.wait();
+            match exec
+                .storage()
+                .claim_idempotency_key("shared-file-key", 30_000, 86_400_000, 50_000)
+                .unwrap()
+            {
+                IdempotencyClaim::Claimed { token } => {
+                    let stmts = lexer::parse(
+                        "CREATE JOURNAL 2024-05-01, 125, 'MultiConn' DEBIT @bank, CREDIT @equity;",
+                    )
+                    .unwrap();
+                    let mut ctx = new_ctx();
+                    exec.execute_script_fenced(
+                        &mut ctx,
+                        &stmts,
+                        "shared-file-key",
+                        token,
+                        50_010,
+                        |_| (r#"{"ok":true}"#.to_string(), 200),
+                    )
+                    .unwrap();
+                    "claimed"
+                }
+                IdempotencyClaim::InFlight => "in_flight",
+                IdempotencyClaim::Cached { .. } => "cached",
+            }
+        }));
+    }
+
+    let outcomes: Vec<&str> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        outcomes.iter().filter(|&&o| o == "claimed").count(),
+        1,
+        "exactly one SQLite connection must claim the key: {outcomes:?}"
+    );
+
+    // A fresh connection must see Cached and must NOT overwrite the completed row.
+    let checker = Arc::new(SqliteStorage::new(&db_path_str).unwrap());
+    let exec = build_executor(checker);
+    assert_eq!(get_balance(&exec, "bank"), Decimal::from(125));
+    assert_eq!(
+        exec.storage()
+            .claim_idempotency_key("shared-file-key", 30_000, 86_400_000, 51_000)
+            .unwrap(),
+        IdempotencyClaim::Cached {
+            response_body: r#"{"ok":true}"#.to_string(),
+            status_code: 200,
+        }
+    );
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_path_str}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path_str}-shm"));
 }

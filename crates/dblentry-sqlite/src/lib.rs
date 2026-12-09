@@ -21,7 +21,7 @@ use dblentry_core::{
 
 pub struct SqliteStorage {
     tx_gate: TxGate,
-    conn: Mutex<Connection>,
+    conn: Mutex<Option<Connection>>,
     tx_counter: AtomicU64,
 }
 
@@ -34,20 +34,31 @@ impl SqliteStorage {
         }
         .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         let storage = Self {
             tx_gate: TxGate::new(),
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Some(conn)),
             tx_counter: AtomicU64::new(1),
         };
         storage.init_schema()?;
         Ok(storage)
     }
 
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, StorageError> {
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            return Err(StorageError::DatabaseError(
+                "SQLite connection invalidated after failed transaction rollback".to_string(),
+            ));
+        }
+        Ok(guard)
+    }
+
     fn init_schema(&self) -> Result<(), StorageError> {
-        let conn = self.conn.lock().unwrap();
+        let guard = self.lock_conn()?;
+        let conn = guard.as_ref().unwrap();
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS entities (
@@ -267,7 +278,8 @@ fn data_value_to_str(dv: &DataValue) -> String {
 impl StorageBackend for SqliteStorage {
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO entities (id) VALUES (?1)",
             params![entity_id],
@@ -278,7 +290,10 @@ impl StorageBackend for SqliteStorage {
 
     fn list_entities(&self) -> Vec<Arc<str>> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = conn_guard.as_ref() else {
+            return Vec::new();
+        };
         let mut stmt = conn
             .prepare("SELECT id FROM entities ORDER BY id")
             .unwrap();
@@ -293,7 +308,10 @@ impl StorageBackend for SqliteStorage {
 
     fn entity_exists(&self, entity_id: &str) -> bool {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = conn_guard.as_ref() else {
+            return false;
+        };
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM entities WHERE id = ?1",
@@ -306,7 +324,8 @@ impl StorageBackend for SqliteStorage {
 
     fn create_account(&self, entity_id: &str, account: &AccountExpression) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
         let unit_rate_id = account.unit_rate_id.as_ref().map(|s| s.to_string());
         let rows = conn.execute(
             "INSERT INTO accounts (id, account_type, unit_rate_id, entity_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
@@ -321,12 +340,14 @@ impl StorageBackend for SqliteStorage {
 
     fn create_rate(&self, _entity_id: &str, _rate: &CreateRateCommand) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
+        let _conn_guard = self.lock_conn()?;
         Ok(())
     }
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO rates (id, date, value, entity_id) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -342,7 +363,8 @@ impl StorageBackend for SqliteStorage {
 
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
         let result: Result<String, _> = conn.query_row(
             "SELECT value FROM rates WHERE entity_id = ?1 AND id = ?2 AND date <= ?3 ORDER BY date DESC LIMIT 1",
             params![entity_id, id, date_to_str(date)],
@@ -358,9 +380,10 @@ impl StorageBackend for SqliteStorage {
 
     fn create_journal(&self, entity_id: &str, command: &CreateJournalCommand) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
         let jid = Uuid::new_v4().to_string();
-        let seq = Self::next_sequence(&conn)?;
+        let seq = Self::next_sequence(conn)?;
         let date_str = date_to_str(command.date);
         let now = OffsetDateTime::now_utc().to_string();
 
@@ -508,7 +531,8 @@ impl StorageBackend for SqliteStorage {
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
 
         // Verify account exists
         let exists: bool = conn
@@ -576,7 +600,8 @@ impl StorageBackend for SqliteStorage {
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
 
         // Verify account exists
         let exists: bool = conn
@@ -728,7 +753,8 @@ impl StorageBackend for SqliteStorage {
         to: Date,
     ) -> Result<HashSet<Arc<DataValue>>, StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
 
         let mut stmt = conn.prepare(
             "SELECT DISTINCT led.dimension_value
@@ -754,7 +780,10 @@ impl StorageBackend for SqliteStorage {
 
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = conn_guard.as_ref() else {
+            return Vec::new();
+        };
         let mut stmt = conn
             .prepare("SELECT id, account_type FROM accounts WHERE entity_id = ?1 ORDER BY id")
             .unwrap();
@@ -775,7 +804,10 @@ impl StorageBackend for SqliteStorage {
 
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = conn_guard.as_ref() else {
+            return Vec::new();
+        };
         let mut stmt = conn
             .prepare("SELECT DISTINCT id FROM rates WHERE entity_id = ?1 ORDER BY id")
             .unwrap();
@@ -792,11 +824,12 @@ impl StorageBackend for SqliteStorage {
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
         let tx_id = self.tx_counter.fetch_add(1, Ordering::SeqCst);
         let depth = self.tx_gate.enter_transaction(tx_id);
-        let res = {
-            let conn = self.conn.lock().unwrap();
+        let res = (|| -> Result<(), StorageError> {
+            let conn_guard = self.lock_conn()?;
+            let conn = conn_guard.as_ref().unwrap();
             conn.execute_batch(&format!("SAVEPOINT dblentry_tx_{tx_id}"))
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))
-        };
+        })();
         if let Err(e) = res {
             let _ = self.tx_gate.exit_transaction(tx_id);
             return Err(e);
@@ -807,13 +840,15 @@ impl StorageBackend for SqliteStorage {
 
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
         let depth = self.tx_gate.verify_top(tx_id)?;
-        let res = {
-            let conn = self.conn.lock().unwrap();
+        {
+            let conn_guard = self.lock_conn()?;
+            let conn = conn_guard.as_ref().unwrap();
+            // Retain transaction ownership on failure so the caller can invoke
+            // rollback_transaction(tx_id) to clean up the open savepoint.
             conn.execute_batch(&format!("RELEASE SAVEPOINT dblentry_tx_{tx_id}"))
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))
-        };
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        }
         self.tx_gate.exit_transaction(tx_id)?;
-        res?;
         tracing::debug!(tx_id, depth, "SQLite transaction/savepoint committed");
         Ok(())
     }
@@ -821,11 +856,26 @@ impl StorageBackend for SqliteStorage {
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
         let depth = self.tx_gate.verify_top(tx_id)?;
         let res = {
-            let conn = self.conn.lock().unwrap();
-            conn.execute_batch(&format!(
-                "ROLLBACK TO SAVEPOINT dblentry_tx_{tx_id}; RELEASE SAVEPOINT dblentry_tx_{tx_id};"
-            ))
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))
+            let mut conn_guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            match conn_guard.as_ref() {
+                Some(conn) => {
+                    let sql_res = conn
+                        .execute_batch(&format!(
+                            "ROLLBACK TO SAVEPOINT dblentry_tx_{tx_id}; RELEASE SAVEPOINT dblentry_tx_{tx_id};"
+                        ))
+                        .map_err(|e| StorageError::DatabaseError(e.to_string()));
+                    if sql_res.is_err() {
+                        // Recovery failed: close/invalidate the connection so SQLite
+                        // discards any uncommitted transaction and no later request
+                        // can observe leaked uncommitted state.
+                        *conn_guard = None;
+                    }
+                    sql_res
+                }
+                None => Err(StorageError::DatabaseError(
+                    "SQLite connection invalidated after failed transaction rollback".to_string(),
+                )),
+            }
         };
         self.tx_gate.exit_transaction(tx_id)?;
         res?;
@@ -841,47 +891,117 @@ impl StorageBackend for SqliteStorage {
         now_ms: u64,
     ) -> Result<IdempotencyClaim, StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
 
-        let existing: Option<(String, i64, String, i64, i64)> = conn
-            .query_row(
-                "SELECT status, lease_until_ms, response_body, status_code, created_at_ms
-                 FROM idempotency_keys WHERE key = ?1",
-                params![key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .ok();
+        let now_i64 = now_ms.min(i64::MAX as u64) as i64;
+        let lease_until_i64 = now_ms.saturating_add(lease_ms).min(i64::MAX as u64) as i64;
+        let ttl_i64 = ttl_ms.min(i64::MAX as u64) as i64;
 
-        if let Some((status, lease_until, response_body, status_code, created_at)) = existing {
-            if status == "completed" {
-                if now_ms.saturating_sub(created_at as u64) < ttl_ms {
-                    return Ok(IdempotencyClaim::Cached {
-                        response_body,
-                        status_code: status_code as u16,
-                    });
-                }
-            } else if status == "pending" && now_ms < (lease_until as u64) {
-                return Ok(IdempotencyClaim::InFlight);
-            }
+        // Serialize inspection, token allocation, and conditional claim across
+        // all connections to the same SQLite database file.
+        let use_immediate = conn.is_autocommit();
+        if use_immediate {
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        } else {
+            conn.execute_batch("SAVEPOINT dblentry_idem_claim")
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         }
 
-        let token = Self::next_fencing_token(&conn)?;
-        let lease_until_ms = now_ms.saturating_add(lease_ms) as i64;
-        conn.execute(
-            "INSERT INTO idempotency_keys (key, status, fencing_token, lease_until_ms, response_body, status_code, created_at_ms)
-             VALUES (?1, 'pending', ?2, ?3, '', 0, ?4)
-             ON CONFLICT(key) DO UPDATE SET
-                 status = 'pending',
-                 fencing_token = excluded.fencing_token,
-                 lease_until_ms = excluded.lease_until_ms,
-                 response_body = '',
-                 status_code = 0,
-                 created_at_ms = excluded.created_at_ms",
-            params![key, token as i64, lease_until_ms, now_ms as i64],
-        )
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let outcome: Result<IdempotencyClaim, StorageError> = (|| {
+            let existing: Option<(String, i64, String, i64, i64)> = conn
+                .query_row(
+                    "SELECT status, lease_until_ms, response_body, status_code, created_at_ms
+                     FROM idempotency_keys WHERE key = ?1",
+                    params![key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .ok();
 
-        Ok(IdempotencyClaim::Claimed { token })
+            if let Some((status, lease_until, response_body, status_code, created_at)) = existing {
+                if status == "completed" {
+                    if now_ms.saturating_sub(created_at as u64) < ttl_ms {
+                        return Ok(IdempotencyClaim::Cached {
+                            response_body,
+                            status_code: status_code as u16,
+                        });
+                    }
+                } else if status == "pending" && now_ms < (lease_until as u64) {
+                    return Ok(IdempotencyClaim::InFlight);
+                }
+            }
+
+            let token = Self::next_fencing_token(conn)?;
+            let changed = conn
+                .execute(
+                    "INSERT INTO idempotency_keys (key, status, fencing_token, lease_until_ms, response_body, status_code, created_at_ms)
+                     VALUES (?1, 'pending', ?2, ?3, '', 0, ?4)
+                     ON CONFLICT(key) DO UPDATE SET
+                         status = 'pending',
+                         fencing_token = excluded.fencing_token,
+                         lease_until_ms = excluded.lease_until_ms,
+                         response_body = '',
+                         status_code = 0,
+                         created_at_ms = excluded.created_at_ms
+                     WHERE (status = 'completed'
+                            AND (?5 = 0 OR (?4 >= created_at_ms AND (?4 - created_at_ms) >= ?5)))
+                        OR (status = 'pending' AND ?4 >= lease_until_ms)",
+                    params![key, token as i64, lease_until_i64, now_i64, ttl_i64],
+                )
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+
+            if changed == 1 {
+                return Ok(IdempotencyClaim::Claimed { token });
+            }
+
+            // Re-read row if conditional update rejected a concurrent state change.
+            let row: (String, i64, String, i64) = conn
+                .query_row(
+                    "SELECT status, lease_until_ms, response_body, status_code
+                     FROM idempotency_keys WHERE key = ?1",
+                    params![key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            if row.0 == "completed" {
+                Ok(IdempotencyClaim::Cached {
+                    response_body: row.2,
+                    status_code: row.3 as u16,
+                })
+            } else {
+                Ok(IdempotencyClaim::InFlight)
+            }
+        })();
+
+        match outcome {
+            Ok(claim) => {
+                let commit_sql = if use_immediate {
+                    "COMMIT"
+                } else {
+                    "RELEASE SAVEPOINT dblentry_idem_claim"
+                };
+                if let Err(e) = conn.execute_batch(commit_sql) {
+                    let rb_sql = if use_immediate {
+                        "ROLLBACK"
+                    } else {
+                        "ROLLBACK TO SAVEPOINT dblentry_idem_claim; RELEASE SAVEPOINT dblentry_idem_claim;"
+                    };
+                    let _ = conn.execute_batch(rb_sql);
+                    return Err(StorageError::DatabaseError(e.to_string()));
+                }
+                Ok(claim)
+            }
+            Err(e) => {
+                let rb_sql = if use_immediate {
+                    "ROLLBACK"
+                } else {
+                    "ROLLBACK TO SAVEPOINT dblentry_idem_claim; RELEASE SAVEPOINT dblentry_idem_claim;"
+                };
+                let _ = conn.execute_batch(rb_sql);
+                Err(e)
+            }
+        }
     }
 
     fn complete_idempotency_key(
@@ -893,7 +1013,8 @@ impl StorageBackend for SqliteStorage {
         now_ms: u64,
     ) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
         let updated = conn
             .execute(
                 "UPDATE idempotency_keys
@@ -914,7 +1035,8 @@ impl StorageBackend for SqliteStorage {
         now_ms: u64,
     ) -> Result<usize, StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
         let cutoff = now_ms.saturating_sub(ttl_ms) as i64;
         let removed = conn
             .execute(
@@ -929,7 +1051,8 @@ impl StorageBackend for SqliteStorage {
 
     fn get_lots(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Vec<LotItem>, StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
 
         let lot_rows: Vec<(i64, String, String, String)> = match dimension {
             Some((dim_key, dim_val)) => {
@@ -1005,7 +1128,8 @@ impl StorageBackend for SqliteStorage {
 
     fn get_total_units(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Decimal, StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
 
         let unit_strs: Vec<String> = match dimension {
             Some((dim_key, dim_val)) => {
@@ -1054,7 +1178,8 @@ impl StorageBackend for SqliteStorage {
 
     fn deplete_lots(&self, entity_id: &str, account_id: &str, units: Decimal, method: &CostMethod, dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>) -> Result<Decimal, StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
 
         let order = match method {
             CostMethod::Fifo => "ASC",
@@ -1204,7 +1329,8 @@ impl StorageBackend for SqliteStorage {
 
     fn split_lots(&self, entity_id: &str, account_id: &str, new_per_old: Decimal, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.lock_conn()?;
+        let conn = conn_guard.as_ref().unwrap();
 
         let rows: Vec<(i64, String, String)> = match dimension {
             Some((dim_key, dim_val)) => {
@@ -1265,7 +1391,8 @@ impl StorageBackend for SqliteStorage {
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = conn_guard.as_ref()?;
         let result: Result<Option<String>, _> = conn.query_row(
             "SELECT unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
             params![entity_id, account_id],
@@ -1279,7 +1406,10 @@ impl StorageBackend for SqliteStorage {
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {
         let _guard = self.tx_gate.operation_guard();
-        let conn = self.conn.lock().unwrap();
+        let conn_guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = conn_guard.as_ref() else {
+            return false;
+        };
         let result: Result<bool, _> = conn.query_row(
             "SELECT unit_rate_id IS NOT NULL FROM accounts WHERE entity_id = ?1 AND id = ?2",
             params![entity_id, account_id],

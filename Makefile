@@ -66,12 +66,13 @@ fmt-check:
 check: fmt-check lint test
 
 tla:
-	@mkdir -p "$(TLA_CACHE_DIR)"
-	@if [ ! -f "$(TLA_CACHE_DIR)/tla2tools.jar" ]; then \
+	@set -e; \
+	mkdir -p "$(TLA_CACHE_DIR)"; \
+	if [ ! -f "$(TLA_CACHE_DIR)/tla2tools.jar" ]; then \
 		curl -fsSL -o "$(TLA_CACHE_DIR)/tla2tools.jar" \
 			"https://github.com/tlaplus/tlaplus/releases/download/$(TLA_VERSION)/tla2tools.jar"; \
-	fi
-	@for spec in TransactionIsolation CrashSafeIdempotency; do \
+	fi; \
+	for spec in TransactionIsolation CrashSafeIdempotency; do \
 		echo "=== Checking $$spec.tla ==="; \
 		if command -v java >/dev/null 2>&1; then \
 			java -XX:+UseParallelGC -cp "$(TLA_CACHE_DIR)/tla2tools.jar" tlc2.TLC \
@@ -89,13 +90,15 @@ tla:
 	done
 
 tla-trace:
-	@mkdir -p "$(TLA_CACHE_DIR)/traces"
-	@if [ ! -f "$(TLA_CACHE_DIR)/tla2tools.jar" ]; then \
+	@set -e; \
+	mkdir -p "$(TLA_CACHE_DIR)/traces"; \
+	if [ ! -f "$(TLA_CACHE_DIR)/tla2tools.jar" ]; then \
 		curl -fsSL -o "$(TLA_CACHE_DIR)/tla2tools.jar" \
 			"https://github.com/tlaplus/tlaplus/releases/download/$(TLA_VERSION)/tla2tools.jar"; \
 	fi
 	DBLENTRY_TRACE_DIR="$(TLA_CACHE_DIR)/traces" cargo test --test protocol_verification test_emit_tla_traces_ -- --nocapture
-	@for backend in memory sqlite; do \
+	@set -e; \
+	for backend in memory sqlite; do \
 		bdir="$(TLA_CACHE_DIR)/traces/$$backend"; \
 		cp specs/tla/*.tla specs/tla/*.cfg "$$bdir/"; \
 		for spec in TransactionIsolationTrace CrashSafeIdempotencyTrace; do \

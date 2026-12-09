@@ -19,24 +19,63 @@ use time::{Date, Month};
 
 fn build_engine(storage: Arc<dyn StorageBackend>) -> (StatementExecutor, ExecutionContext) {
     let registry = FunctionRegistry::new();
-    registry.register_function("balance", Function::Scalar(Arc::new(Balance::new(storage.clone()))));
-    registry.register_function("statement", Function::Scalar(Arc::new(Statement::new(storage.clone()))));
-    registry.register_function("trial_balance", Function::Scalar(Arc::new(TrialBalance::new(storage.clone()))));
-    registry.register_function("income_statement", Function::Scalar(Arc::new(IncomeStatement::new(storage.clone()))));
-    registry.register_function("account_count", Function::Scalar(Arc::new(AccountCount::new(storage.clone()))));
-    registry.register_function("convert", Function::Scalar(Arc::new(Convert::new(storage.clone()))));
-    registry.register_function("fx_rate", Function::Scalar(Arc::new(FxRate::new(storage.clone()))));
+    registry.register_function(
+        "balance",
+        Function::Scalar(Arc::new(Balance::new(storage.clone()))),
+    );
+    registry.register_function(
+        "statement",
+        Function::Scalar(Arc::new(Statement::new(storage.clone()))),
+    );
+    registry.register_function(
+        "trial_balance",
+        Function::Scalar(Arc::new(TrialBalance::new(storage.clone()))),
+    );
+    registry.register_function(
+        "income_statement",
+        Function::Scalar(Arc::new(IncomeStatement::new(storage.clone()))),
+    );
+    registry.register_function(
+        "account_count",
+        Function::Scalar(Arc::new(AccountCount::new(storage.clone()))),
+    );
+    registry.register_function(
+        "convert",
+        Function::Scalar(Arc::new(Convert::new(storage.clone()))),
+    );
+    registry.register_function(
+        "fx_rate",
+        Function::Scalar(Arc::new(FxRate::new(storage.clone()))),
+    );
     registry.register_function("round", Function::Scalar(Arc::new(Round)));
     registry.register_function("abs", Function::Scalar(Arc::new(Abs)));
     registry.register_function("min", Function::Scalar(Arc::new(Min)));
     registry.register_function("max", Function::Scalar(Arc::new(Max)));
-    registry.register_function("units", Function::Scalar(Arc::new(Units::new(storage.clone()))));
-    registry.register_function("market_value", Function::Scalar(Arc::new(MarketValue::new(storage.clone()))));
-    registry.register_function("unrealized_gain", Function::Scalar(Arc::new(UnrealizedGain::new(storage.clone()))));
-    registry.register_function("cost_basis", Function::Scalar(Arc::new(CostBasis::new(storage.clone()))));
-    registry.register_function("lots", Function::Scalar(Arc::new(Lots::new(storage.clone()))));
+    registry.register_function(
+        "units",
+        Function::Scalar(Arc::new(Units::new(storage.clone()))),
+    );
+    registry.register_function(
+        "market_value",
+        Function::Scalar(Arc::new(MarketValue::new(storage.clone()))),
+    );
+    registry.register_function(
+        "unrealized_gain",
+        Function::Scalar(Arc::new(UnrealizedGain::new(storage.clone()))),
+    );
+    registry.register_function(
+        "cost_basis",
+        Function::Scalar(Arc::new(CostBasis::new(storage.clone()))),
+    );
+    registry.register_function(
+        "lots",
+        Function::Scalar(Arc::new(Lots::new(storage.clone()))),
+    );
 
-    let evaluator = Arc::new(ExpressionEvaluator::new(Arc::new(registry), storage.clone()));
+    let evaluator = Arc::new(ExpressionEvaluator::new(
+        Arc::new(registry),
+        storage.clone(),
+    ));
     let exec = StatementExecutor::new(evaluator, storage);
     let eff_date = Date::from_calendar_date(2024, Month::January, 1).unwrap();
     let ctx = ExecutionContext::new(eff_date, QueryVariables::new());
@@ -57,7 +96,8 @@ fn run_script(
     fql: &str,
 ) -> Result<Vec<dblentry::statement_executor::ExecutionResult>, String> {
     let stmts = lexer::parse(fql).map_err(|e| format!("parse: {e}"))?;
-    exec.execute_script(ctx, &stmts).map_err(|e| format!("exec: {e}"))
+    exec.execute_script(ctx, &stmts)
+        .map_err(|e| format!("exec: {e}"))
 }
 
 fn query_money(exec: &StatementExecutor, ctx: &mut ExecutionContext, expr: &str) -> Decimal {
@@ -252,9 +292,7 @@ fn ledger_op_to_fql(op: &LedgerOp) -> (String, bool) {
             let d = cents_to_fql(*debit_cents);
             let c = cents_to_fql(*credit_cents);
             (
-                format!(
-                    "CREATE JOURNAL {date}, {d}, 'Bad' DEBIT @bank {d}, CREDIT @equity {c};"
-                ),
+                format!("CREATE JOURNAL {date}, {d}, 'Bad' DEBIT @bank {d}, CREDIT @equity {c};"),
                 false,
             )
         }
@@ -682,8 +720,9 @@ fn prop_differential_postgres_vs_memory_and_sqlite() {
     use dblentry_postgres::PostgresStorage;
     use proptest::test_runner::{Config, TestRunner};
 
-    let conn_str = std::env::var("DBLENTRY_TEST_POSTGRES_URL")
-        .unwrap_or_else(|_| "host=localhost user=dblentry password=dblentry dbname=dblentry".to_string());
+    let conn_str = std::env::var("DBLENTRY_TEST_POSTGRES_URL").unwrap_or_else(|_| {
+        "host=localhost user=dblentry password=dblentry dbname=dblentry".to_string()
+    });
     if postgres::Client::connect(&conn_str, postgres::NoTls).is_err() {
         eprintln!("Skipping PostgreSQL property test: no connection available");
         return;

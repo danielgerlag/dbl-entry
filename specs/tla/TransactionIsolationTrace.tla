@@ -26,7 +26,8 @@ TraceStep ==
     /\ LET ev == Trace[traceIdx]
        IN CASE ev.action = "BeginScript"      -> BeginScript(ev.s)
             [] ev.action = "PostJournal"      -> PostJournal(ev.s, ev.d, ev.c, ev.amt)
-            [] ev.action = "ReadBalance"      -> ReadBalance(ev.s, ev.a)
+            [] ev.action = "ReadBalance"      -> /\ LocalBalance(ev.s, ev.a) = ev.observed
+                                                 /\ ReadBalance(ev.s, ev.a)
             [] ev.action = "ExplicitBegin"    -> ExplicitBegin(ev.s)
             [] ev.action = "ExplicitCommit"   -> ExplicitCommit(ev.s)
             [] ev.action = "ExplicitRollback" -> ExplicitRollback(ev.s)

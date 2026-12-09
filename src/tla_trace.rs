@@ -7,19 +7,35 @@ use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub enum TxTraceEvent {
-    BeginScript { session: String },
+    BeginScript {
+        session: String,
+    },
     PostJournal {
         session: String,
         debit: String,
         credit: String,
         amount: i64,
     },
-    ReadBalance { session: String, account: String },
-    ExplicitBegin { session: String },
-    ExplicitCommit { session: String },
-    ExplicitRollback { session: String },
-    ScriptCommit { session: String },
-    ScriptAbort { session: String },
+    ReadBalance {
+        session: String,
+        account: String,
+        observed: i64,
+    },
+    ExplicitBegin {
+        session: String,
+    },
+    ExplicitCommit {
+        session: String,
+    },
+    ExplicitRollback {
+        session: String,
+    },
+    ScriptCommit {
+        session: String,
+    },
+    ScriptAbort {
+        session: String,
+    },
 }
 
 #[derive(Default)]
@@ -90,8 +106,7 @@ impl TxTraceRecorder {
                     let d = cur_sp.entry(session.clone()).or_insert(0);
                     *d = d.saturating_sub(1);
                 }
-                TxTraceEvent::ScriptCommit { session }
-                | TxTraceEvent::ScriptAbort { session } => {
+                TxTraceEvent::ScriptCommit { session } | TxTraceEvent::ScriptAbort { session } => {
                     sessions.insert(session.clone());
                 }
             }
@@ -142,9 +157,13 @@ impl TxTraceRecorder {
                     "    [action |-> \"PostJournal\", s |-> \"{}\", d |-> \"{}\", c |-> \"{}\", amt |-> {}]",
                     session, debit, credit, amount
                 ),
-                TxTraceEvent::ReadBalance { session, account } => format!(
-                    "    [action |-> \"ReadBalance\", s |-> \"{}\", a |-> \"{}\"]",
-                    session, account
+                TxTraceEvent::ReadBalance {
+                    session,
+                    account,
+                    observed,
+                } => format!(
+                    "    [action |-> \"ReadBalance\", s |-> \"{}\", a |-> \"{}\", observed |-> {}]",
+                    session, account, observed
                 ),
                 TxTraceEvent::ExplicitBegin { session } => {
                     format!("    [action |-> \"ExplicitBegin\", s |-> \"{}\"]", session)
@@ -280,10 +299,9 @@ impl IdemTraceRecorder {
                 IdemTraceEvent::CrashWorker { worker } => {
                     format!("    [action |-> \"CrashWorker\", w |-> \"{}\"]", worker)
                 }
-                IdemTraceEvent::ExpireCrashedLease { key } => format!(
-                    "    [action |-> \"ExpireCrashedLease\", k |-> \"{}\"]",
-                    key
-                ),
+                IdemTraceEvent::ExpireCrashedLease { key } => {
+                    format!("    [action |-> \"ExpireCrashedLease\", k |-> \"{}\"]", key)
+                }
                 IdemTraceEvent::ExpireSlowLease { key } => {
                     format!("    [action |-> \"ExpireSlowLease\", k |-> \"{}\"]", key)
                 }
