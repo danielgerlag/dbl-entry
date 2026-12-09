@@ -1,17 +1,35 @@
-use std::{collections::{BTreeMap, HashMap, HashSet}, sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}}, ops::Bound};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::Bound,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+};
 
 use rust_decimal::Decimal;
 use time::Date;
 use uuid::Uuid;
 
-use dblentry_core::{
-    AccountExpression, AccountType,
-    CreateJournalCommand, LedgerEntryCommand, CreateRateCommand, SetRateCommand,
-    DataValue, JournalEntry, StatementTxn, Lot, LotItem, CostMethod,
+use dblentry_core::storage::{
+    FencingToken, IdempotencyClaim, StorageBackend, StorageError, TransactionId, TxGate,
 };
-use dblentry_core::storage::{StorageBackend, StorageError, TransactionId};
+use dblentry_core::{
+    AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand,
+    DataValue, JournalEntry, LedgerEntryCommand, Lot, LotItem, SetRateCommand, StatementTxn,
+};
 
 const DEFAULT_ENTITY: &str = "default";
+
+#[derive(Clone)]
+struct IdempotencyRecord {
+    completed: bool,
+    token: FencingToken,
+    lease_until_ms: u64,
+    response_body: String,
+    status_code: u16,
+    created_at_ms: u64,
+}
 
 #[derive(Clone)]
 struct EntityData {
@@ -36,14 +54,18 @@ impl EntityData {
 
 struct Snapshot {
     entities: BTreeMap<Arc<str>, EntityData>,
+    idempotency: HashMap<String, IdempotencyRecord>,
     sequence_value: u64,
 }
 
 pub struct InMemoryStorage {
+    tx_gate: TxGate,
     entities: RwLock<BTreeMap<Arc<str>, EntityData>>,
+    idempotency: RwLock<HashMap<String, IdempotencyRecord>>,
+    fencing_counter: AtomicU64,
     sequence_counter: AtomicU64,
     tx_counter: AtomicU64,
-    snapshots: RwLock<HashMap<TransactionId, Snapshot>>,
+    snapshots: Mutex<Vec<(TransactionId, Snapshot)>>,
 }
 
 impl Default for InMemoryStorage {
@@ -57,10 +79,13 @@ impl InMemoryStorage {
         let mut entities = BTreeMap::new();
         entities.insert(Arc::from(DEFAULT_ENTITY), EntityData::new());
         Self {
+            tx_gate: TxGate::new(),
             entities: RwLock::new(entities),
+            idempotency: RwLock::new(HashMap::new()),
+            fencing_counter: AtomicU64::new(1),
             sequence_counter: AtomicU64::new(1),
             tx_counter: AtomicU64::new(1),
-            snapshots: RwLock::new(HashMap::new()),
+            snapshots: Mutex::new(Vec::new()),
         }
     }
 
@@ -71,6 +96,7 @@ impl InMemoryStorage {
 
 impl StorageBackend for InMemoryStorage {
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut entities = self.entities.write().unwrap();
         let key: Arc<str> = Arc::from(entity_id);
         if entities.contains_key(&key) {
@@ -81,14 +107,17 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn list_entities(&self) -> Vec<Arc<str>> {
+        let _guard = self.tx_gate.operation_guard();
         self.entities.read().unwrap().keys().cloned().collect()
     }
 
     fn entity_exists(&self, entity_id: &str) -> bool {
+        let _guard = self.tx_gate.operation_guard();
         self.entities.read().unwrap().contains_key(entity_id)
     }
 
     fn create_account(&self, entity_id: &str, account: &AccountExpression) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut entities = self.entities.write().unwrap();
         let entity = entities.get_mut(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -104,6 +133,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn create_rate(&self, entity_id: &str, rate: &CreateRateCommand) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut entities = self.entities.write().unwrap();
         let entity = entities.get_mut(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -112,6 +142,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut entities = self.entities.write().unwrap();
         let entity = entities.get_mut(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -122,6 +153,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         let entity = entities.get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -131,9 +163,25 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn create_journal(&self, entity_id: &str, command: &CreateJournalCommand) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let jid = Uuid::new_v4().as_u128();
-        let seq = self.next_sequence();
 
+        let mut entities = self.entities.write().unwrap();
+        let entity = entities.get_mut(entity_id)
+            .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
+
+        // Validate all target accounts exist before mutating state
+        for ledger_entry in &command.ledger_entries {
+            let account_id = match ledger_entry {
+                LedgerEntryCommand::Debit { account_id, .. }
+                | LedgerEntryCommand::Credit { account_id, .. } => account_id,
+            };
+            if !entity.ledger_accounts.contains_key(account_id) {
+                return Err(StorageError::AccountNotFound(account_id.to_string()));
+            }
+        }
+
+        let seq = self.next_sequence();
         let entry = JournalEntry {
             id: jid,
             sequence: seq,
@@ -143,10 +191,6 @@ impl StorageBackend for InMemoryStorage {
             dimensions: command.dimensions.clone(),
             created_at: time::OffsetDateTime::now_utc(),
         };
-
-        let mut entities = self.entities.write().unwrap();
-        let entity = entities.get_mut(entity_id)
-            .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
 
         entity.journals.insert(jid, entry);
 
@@ -186,6 +230,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn get_balance(&self, entity_id: &str, account_id: &str, date: Date, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Decimal, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         let entity = entities.get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -195,6 +240,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn get_statement(&self, entity_id: &str, account_id: &str, from: Bound<Date>, to: Bound<Date>, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<DataValue, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         let entity = entities.get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -219,6 +265,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn get_dimension_values(&self, entity_id: &str, account_id: &str, dimension_key: Arc<str>, from: Date, to: Date) -> Result<HashSet<Arc<DataValue>>, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         let entity = entities.get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -228,6 +275,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)> {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         match entities.get(entity_id) {
             Some(entity) => entity.ledger_accounts.iter()
@@ -238,6 +286,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>> {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         match entities.get(entity_id) {
             Some(entity) => entity.rates.keys().cloned().collect(),
@@ -247,32 +296,131 @@ impl StorageBackend for InMemoryStorage {
 
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
         let tx_id = self.tx_counter.fetch_add(1, Ordering::SeqCst);
+        let depth = self.tx_gate.enter_transaction(tx_id);
         let snapshot = Snapshot {
             entities: self.entities.read().unwrap().clone(),
+            idempotency: self.idempotency.read().unwrap().clone(),
             sequence_value: self.sequence_counter.load(Ordering::SeqCst),
         };
-        self.snapshots.write().unwrap().insert(tx_id, snapshot);
-        tracing::debug!(tx_id, "Transaction started");
+        self.snapshots.lock().unwrap().push((tx_id, snapshot));
+        tracing::debug!(tx_id, depth, "Transaction started");
         Ok(tx_id)
     }
 
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        self.snapshots.write().unwrap().remove(&tx_id)
-            .ok_or(StorageError::NoActiveTransaction)?;
-        tracing::debug!(tx_id, "Transaction committed");
+        self.tx_gate.verify_top(tx_id)?;
+        {
+            let mut stack = self.snapshots.lock().unwrap();
+            match stack.last() {
+                Some((id, _)) if *id == tx_id => {
+                    stack.pop();
+                }
+                _ => return Err(StorageError::NoActiveTransaction),
+            }
+        }
+        let depth = self.tx_gate.exit_transaction(tx_id)?;
+        tracing::debug!(tx_id, depth, "Transaction committed");
         Ok(())
     }
 
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        let snapshot = self.snapshots.write().unwrap().remove(&tx_id)
-            .ok_or(StorageError::NoActiveTransaction)?;
+        self.tx_gate.verify_top(tx_id)?;
+        let snapshot = {
+            let mut stack = self.snapshots.lock().unwrap();
+            match stack.last() {
+                Some((id, _)) if *id == tx_id => stack.pop().unwrap().1,
+                _ => return Err(StorageError::NoActiveTransaction),
+            }
+        };
         *self.entities.write().unwrap() = snapshot.entities;
+        *self.idempotency.write().unwrap() = snapshot.idempotency;
         self.sequence_counter.store(snapshot.sequence_value, Ordering::SeqCst);
-        tracing::debug!(tx_id, "Transaction rolled back");
+        let depth = self.tx_gate.exit_transaction(tx_id)?;
+        tracing::debug!(tx_id, depth, "Transaction rolled back");
         Ok(())
     }
 
+    fn claim_idempotency_key(
+        &self,
+        key: &str,
+        lease_ms: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<IdempotencyClaim, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
+        let mut idem = self.idempotency.write().unwrap();
+        if let Some(rec) = idem.get(key) {
+            if rec.completed {
+                if now_ms.saturating_sub(rec.created_at_ms) < ttl_ms {
+                    return Ok(IdempotencyClaim::Cached {
+                        response_body: rec.response_body.clone(),
+                        status_code: rec.status_code,
+                    });
+                }
+                // Completed entry expired past TTL — allow reclaim
+            } else if now_ms < rec.lease_until_ms {
+                return Ok(IdempotencyClaim::InFlight);
+            }
+            // Pending lease expired — reclaim with a higher fencing token
+        }
+
+        let token = self.fencing_counter.fetch_add(1, Ordering::SeqCst);
+        idem.insert(
+            key.to_string(),
+            IdempotencyRecord {
+                completed: false,
+                token,
+                lease_until_ms: now_ms.saturating_add(lease_ms),
+                response_body: String::new(),
+                status_code: 0,
+                created_at_ms: now_ms,
+            },
+        );
+        Ok(IdempotencyClaim::Claimed { token })
+    }
+
+    fn complete_idempotency_key(
+        &self,
+        key: &str,
+        token: FencingToken,
+        response_body: &str,
+        status_code: u16,
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
+        let mut idem = self.idempotency.write().unwrap();
+        match idem.get_mut(key) {
+            Some(rec) if !rec.completed && rec.token == token => {
+                rec.completed = true;
+                rec.response_body = response_body.to_string();
+                rec.status_code = status_code;
+                rec.created_at_ms = now_ms;
+                Ok(())
+            }
+            _ => Err(StorageError::StaleFencingToken(key.to_string())),
+        }
+    }
+
+    fn cleanup_expired_idempotency_keys(
+        &self,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<usize, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
+        let mut idem = self.idempotency.write().unwrap();
+        let before = idem.len();
+        idem.retain(|_, rec| {
+            if rec.completed {
+                now_ms.saturating_sub(rec.created_at_ms) < ttl_ms
+            } else {
+                now_ms < rec.lease_until_ms
+            }
+        });
+        Ok(before - idem.len())
+    }
+
     fn get_lots(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Vec<LotItem>, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         let entity = entities.get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -283,6 +431,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn get_total_units(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Decimal, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         let entity = entities.get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -293,6 +442,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn deplete_lots(&self, entity_id: &str, account_id: &str, units: Decimal, method: &CostMethod, dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>) -> Result<Decimal, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut entities = self.entities.write().unwrap();
         let entity = entities.get_mut(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -307,6 +457,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn split_lots(&self, entity_id: &str, account_id: &str, new_per_old: Decimal, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut entities = self.entities.write().unwrap();
         let entity = entities.get_mut(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
@@ -317,12 +468,14 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         entities.get(entity_id)
             .and_then(|e| e.unit_rate_links.get(account_id).cloned())
     }
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {
+        let _guard = self.tx_gate.operation_guard();
         let entities = self.entities.read().unwrap();
         entities.get(entity_id)
             .map(|e| e.lot_stores.contains_key(account_id))

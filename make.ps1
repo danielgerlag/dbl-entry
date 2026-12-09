@@ -47,6 +47,8 @@ function Target-Help {
     Write-Host "  build-all        Build both backend and UI"
     Write-Host "  test             Run Rust tests"
     Write-Host "  test-all         Run all tests including Postgres"
+    Write-Host "  tla              Run TLC model checker on specs/tla/*.tla"
+    Write-Host "  tla-trace        Emit Rust execution traces and validate them with TLC"
     Write-Host "  lint             Run clippy linter"
     Write-Host "  fmt              Format Rust code"
     Write-Host "  fmt-check        Check Rust code formatting"
@@ -80,6 +82,63 @@ function Target-Fmt           { Invoke-Step "fmt"      { cargo fmt --all } }
 function Target-FmtCheck      { Invoke-Step "fmt-check"{ cargo fmt --all -- --check } }
 function Target-Check         { Target-FmtCheck; Target-Lint; Target-Test }
 
+function Target-Tla {
+    Invoke-Step "tla" {
+        $tlaDir = Join-Path $env:TEMP "dblentry-tla"
+        New-Item -ItemType Directory -Force -Path $tlaDir | Out-Null
+        $jar = Join-Path $tlaDir "tla2tools.jar"
+        if (-not (Test-Path $jar)) {
+            curl.exe -fsSL -o $jar "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        $specDir = Join-Path $Root "specs\tla"
+        $hasJava = $null -ne (Get-Command java -ErrorAction SilentlyContinue)
+        foreach ($spec in @("TransactionIsolation", "CrashSafeIdempotency")) {
+            Write-Host "=== Checking $spec.tla ===" -ForegroundColor Cyan
+            if ($hasJava) {
+                $metaDir = Join-Path $tlaDir "meta-$spec"
+                java -XX:+UseParallelGC -cp $jar tlc2.TLC -workers auto -deadlock -metadir $metaDir -config (Join-Path $specDir "$spec.cfg") (Join-Path $specDir "$spec.tla")
+            } else {
+                docker run --rm -v "${tlaDir}:/tla:ro" -v "${specDir}:/specs:ro" eclipse-temurin:21-jre-alpine java -XX:+UseParallelGC -cp /tla/tla2tools.jar tlc2.TLC -workers auto -deadlock -metadir "/tmp/meta-$spec" -config "/specs/$spec.cfg" "/specs/$spec.tla"
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+    }
+}
+
+function Target-TlaTrace {
+    Invoke-Step "tla-trace" {
+        $tlaDir = Join-Path $env:TEMP "dblentry-tla"
+        $traceDir = Join-Path $tlaDir "traces"
+        New-Item -ItemType Directory -Force -Path $traceDir | Out-Null
+        $jar = Join-Path $tlaDir "tla2tools.jar"
+        if (-not (Test-Path $jar)) {
+            curl.exe -fsSL -o $jar "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        $env:DBLENTRY_TRACE_DIR = $traceDir
+        cargo test --test protocol_verification test_emit_tla_traces_ -- --nocapture
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $specDir = Join-Path $Root "specs\tla"
+        $hasJava = $null -ne (Get-Command java -ErrorAction SilentlyContinue)
+        foreach ($backend in @("memory", "sqlite")) {
+            $bDir = Join-Path $traceDir $backend
+            Copy-Item (Join-Path $specDir "*.tla") $bDir -Force
+            Copy-Item (Join-Path $specDir "*.cfg") $bDir -Force
+            foreach ($spec in @("TransactionIsolationTrace", "CrashSafeIdempotencyTrace")) {
+                Write-Host "=== Validating $backend trace against $spec.tla ===" -ForegroundColor Cyan
+                if ($hasJava) {
+                    $metaDir = Join-Path $tlaDir "meta-$backend-$spec"
+                    java -XX:+UseParallelGC -cp $jar tlc2.TLC -workers auto -deadlock -metadir $metaDir -config (Join-Path $bDir "$spec.cfg") (Join-Path $bDir "$spec.tla")
+                } else {
+                    docker run --rm -v "${tlaDir}:/tla:ro" -v "${bDir}:/work:ro" eclipse-temurin:21-jre-alpine java -XX:+UseParallelGC -cp /tla/tla2tools.jar tlc2.TLC -workers auto -deadlock -metadir "/tmp/meta-$backend-$spec" -config "/work/$spec.cfg" "/work/$spec.tla"
+                }
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+        }
+    }
+}
 function Target-Run           { Invoke-Step "run"         { cargo run -- --port $Port } }
 function Target-RunRelease    { Invoke-Step "run-release" { cargo run --release -- --port $Port } }
 function Target-RunUi {
@@ -172,6 +231,8 @@ switch ($Target) {
     "build-all"     { Target-BuildAll }
     "test"          { Target-Test }
     "test-all"      { Target-TestAll }
+    "tla"           { Target-Tla }
+    "tla-trace"     { Target-TlaTrace }
     "lint"          { Target-Lint }
     "fmt"           { Target-Fmt }
     "fmt-check"     { Target-FmtCheck }

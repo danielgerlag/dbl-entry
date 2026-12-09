@@ -10,6 +10,7 @@ pub mod evaluator;
 pub mod statement_executor;
 pub mod models;
 pub mod storage;
+pub mod tla_trace;
 pub mod function_registry;
 pub mod functions;
 

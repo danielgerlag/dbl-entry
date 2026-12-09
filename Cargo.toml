@@ -53,6 +53,7 @@ dblentry-sqlite = { path = "crates/dblentry-sqlite" }
 dblentry-postgres = { path = "crates/dblentry-postgres" }
 paste = "1.0"
 postgres = "0.19"
+proptest = "1.5"
 rust_decimal_macros = "1.31"
 
 [[bench]]

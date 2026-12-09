@@ -10,5 +10,8 @@ pub mod storage;
 pub use models::{DataValue, StatementTxn, TrialBalanceItem, AccountType, AccountExpression, Lot, LotItem, CostMethod};
 pub use models::write::{CreateJournalCommand, LedgerEntryCommand, CreateRateCommand, SetRateCommand};
 pub use models::read::JournalEntry;
-pub use storage::{StorageBackend, StorageError, TransactionId};
+pub use storage::{
+    current_time_ms, FencingToken, IdempotencyClaim, StorageBackend, StorageError, TransactionId,
+    TxGate,
+};
 

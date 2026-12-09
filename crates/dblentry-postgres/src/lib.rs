@@ -14,16 +14,15 @@ use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
 use dblentry_core::{
-    AccountExpression, AccountType, CostMethod, LotItem,
-    CreateJournalCommand, CreateRateCommand, LedgerEntryCommand, SetRateCommand,
-    DataValue, StatementTxn,
-    StorageBackend, StorageError, TransactionId,
+    AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand,
+    DataValue, FencingToken, IdempotencyClaim, LedgerEntryCommand, LotItem, SetRateCommand,
+    StatementTxn, StorageBackend, StorageError, TransactionId, TxGate,
 };
 
 pub struct PostgresStorage {
+    tx_gate: TxGate,
     client: Mutex<Client>,
     tx_counter: AtomicU64,
-    active_tx: Mutex<Option<TransactionId>>,
 }
 
 impl PostgresStorage {
@@ -32,9 +31,9 @@ impl PostgresStorage {
             .map_err(|e| StorageError::DatabaseError(format!("PostgreSQL connection failed: {}", e)))?;
 
         let storage = Self {
+            tx_gate: TxGate::new(),
             client: Mutex::new(client),
             tx_counter: AtomicU64::new(1),
-            active_tx: Mutex::new(None),
         };
         storage.init_schema()?;
         Ok(storage)
@@ -139,10 +138,39 @@ impl PostgresStorage {
 
             CREATE INDEX IF NOT EXISTS idx_pg_lot_account ON lots(entity_id, account_id);
             CREATE INDEX IF NOT EXISTS idx_pg_lot_dims ON lot_dimensions(lot_id, dimension_key, dimension_value);
+
+            CREATE TABLE IF NOT EXISTS idempotency_token_seq (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                value BIGINT NOT NULL
+            );
+
+            INSERT INTO idempotency_token_seq (id, value) VALUES (1, 0)
+                ON CONFLICT (id) DO NOTHING;
+
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                key TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                fencing_token BIGINT NOT NULL,
+                lease_until_ms BIGINT NOT NULL,
+                response_body TEXT NOT NULL DEFAULT '',
+                status_code INTEGER NOT NULL DEFAULT 0,
+                created_at_ms BIGINT NOT NULL
+            );
             ",
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         Ok(())
+    }
+
+    fn next_fencing_token(client: &mut Client) -> Result<FencingToken, StorageError> {
+        let row = client
+            .query_one(
+                "UPDATE idempotency_token_seq SET value = value + 1 WHERE id = 1 RETURNING value",
+                &[],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let token: i64 = row.get(0);
+        Ok(token as u64)
     }
 
     fn next_sequence(client: &mut Client) -> Result<u64, StorageError> {
@@ -228,6 +256,7 @@ fn data_value_to_str(dv: &DataValue) -> String {
 
 impl StorageBackend for PostgresStorage {
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         client
             .execute(
@@ -239,6 +268,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_entities(&self) -> Vec<Arc<str>> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let rows = client
             .query("SELECT id FROM entities ORDER BY id", &[])
@@ -252,6 +282,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn entity_exists(&self, entity_id: &str) -> bool {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let result = client.query_one(
             "SELECT COUNT(*) > 0 FROM entities WHERE id = $1",
@@ -264,6 +295,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn create_account(&self, entity_id: &str, account: &AccountExpression) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let unit_rate_id_opt = account.unit_rate_id.as_ref().map(|r| r.as_ref());
         let rows = client
@@ -280,11 +312,13 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn create_rate(&self, _entity_id: &str, _rate: &CreateRateCommand) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         // Rate creation is a no-op; rates are stored via set_rate
         Ok(())
     }
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let date_str = date_to_str(command.date);
         let val_str = command.rate.to_string();
@@ -299,6 +333,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let date_str = date_to_str(date);
         let result = client.query_opt(
@@ -317,6 +352,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn create_journal(&self, entity_id: &str, command: &CreateJournalCommand) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let jid = Uuid::new_v4().to_string();
         let seq = Self::next_sequence(&mut client)?;
@@ -507,6 +543,7 @@ impl StorageBackend for PostgresStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
 
         // Verify account exists
@@ -565,6 +602,7 @@ impl StorageBackend for PostgresStorage {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
 
         // Verify account exists
@@ -701,6 +739,7 @@ impl StorageBackend for PostgresStorage {
         from: Date,
         to: Date,
     ) -> Result<HashSet<Arc<DataValue>>, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
 
         let rows = client
@@ -729,6 +768,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let rows = client
             .query("SELECT id, account_type FROM accounts WHERE entity_id = $1 ORDER BY id", &[&entity_id])
@@ -744,6 +784,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let rows = client
             .query("SELECT DISTINCT id FROM rates WHERE entity_id = $1 ORDER BY id", &[&entity_id])
@@ -758,45 +799,176 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
-        let mut client = self.client.lock().unwrap();
-        client
-            .batch_execute("SAVEPOINT dblentry_tx")
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let tx_id = self.tx_counter.fetch_add(1, Ordering::SeqCst);
-        *self.active_tx.lock().unwrap() = Some(tx_id);
-        tracing::debug!(tx_id, "PostgreSQL transaction started");
+        let depth = self.tx_gate.enter_transaction(tx_id);
+        let sql = if depth == 1 {
+            "BEGIN".to_string()
+        } else {
+            format!("SAVEPOINT dblentry_tx_{tx_id}")
+        };
+        let res = {
+            let mut client = self.client.lock().unwrap();
+            client
+                .batch_execute(&sql)
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))
+        };
+        if let Err(e) = res {
+            let _ = self.tx_gate.exit_transaction(tx_id);
+            return Err(e);
+        }
+        tracing::debug!(tx_id, depth, "PostgreSQL transaction/savepoint started");
         Ok(tx_id)
     }
 
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        let mut active = self.active_tx.lock().unwrap();
-        if *active != Some(tx_id) {
-            return Err(StorageError::NoActiveTransaction);
-        }
-        let mut client = self.client.lock().unwrap();
-        client
-            .batch_execute("RELEASE SAVEPOINT dblentry_tx")
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        *active = None;
-        tracing::debug!(tx_id, "PostgreSQL transaction committed");
+        let depth = self.tx_gate.verify_top(tx_id)?;
+        let sql = if depth == 1 {
+            "COMMIT".to_string()
+        } else {
+            format!("RELEASE SAVEPOINT dblentry_tx_{tx_id}")
+        };
+        let res = {
+            let mut client = self.client.lock().unwrap();
+            client
+                .batch_execute(&sql)
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))
+        };
+        self.tx_gate.exit_transaction(tx_id)?;
+        res?;
+        tracing::debug!(tx_id, depth, "PostgreSQL transaction/savepoint committed");
         Ok(())
     }
 
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        let mut active = self.active_tx.lock().unwrap();
-        if *active != Some(tx_id) {
-            return Err(StorageError::NoActiveTransaction);
-        }
-        let mut client = self.client.lock().unwrap();
-        client
-            .batch_execute("ROLLBACK TO SAVEPOINT dblentry_tx")
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        *active = None;
-        tracing::debug!(tx_id, "PostgreSQL transaction rolled back");
+        let depth = self.tx_gate.verify_top(tx_id)?;
+        let sql = if depth == 1 {
+            "ROLLBACK".to_string()
+        } else {
+            format!(
+                "ROLLBACK TO SAVEPOINT dblentry_tx_{tx_id}; RELEASE SAVEPOINT dblentry_tx_{tx_id};"
+            )
+        };
+        let res = {
+            let mut client = self.client.lock().unwrap();
+            client
+                .batch_execute(&sql)
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))
+        };
+        self.tx_gate.exit_transaction(tx_id)?;
+        res?;
+        tracing::debug!(tx_id, depth, "PostgreSQL transaction/savepoint rolled back");
         Ok(())
     }
 
+    fn claim_idempotency_key(
+        &self,
+        key: &str,
+        lease_ms: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<IdempotencyClaim, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
+        let mut client = self.client.lock().unwrap();
+
+        let existing = client
+            .query_opt(
+                "SELECT status, lease_until_ms, response_body, status_code, created_at_ms
+                 FROM idempotency_keys WHERE key = $1",
+                &[&key],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+
+        if let Some(row) = existing {
+            let status: String = row.get(0);
+            let lease_until: i64 = row.get(1);
+            let response_body: String = row.get(2);
+            let status_code: i32 = row.get(3);
+            let created_at: i64 = row.get(4);
+
+            if status == "completed" {
+                if now_ms.saturating_sub(created_at as u64) < ttl_ms {
+                    return Ok(IdempotencyClaim::Cached {
+                        response_body,
+                        status_code: status_code as u16,
+                    });
+                }
+            } else if status == "pending" && now_ms < (lease_until as u64) {
+                return Ok(IdempotencyClaim::InFlight);
+            }
+        }
+
+        let token = Self::next_fencing_token(&mut client)?;
+        let token_i64 = token as i64;
+        let lease_until_i64 = now_ms.saturating_add(lease_ms) as i64;
+        let now_i64 = now_ms as i64;
+
+        client
+            .execute(
+                "INSERT INTO idempotency_keys (key, status, fencing_token, lease_until_ms, response_body, status_code, created_at_ms)
+                 VALUES ($1, 'pending', $2, $3, '', 0, $4)
+                 ON CONFLICT (key) DO UPDATE SET
+                     status = 'pending',
+                     fencing_token = EXCLUDED.fencing_token,
+                     lease_until_ms = EXCLUDED.lease_until_ms,
+                     response_body = '',
+                     status_code = 0,
+                     created_at_ms = EXCLUDED.created_at_ms",
+                &[&key, &token_i64, &lease_until_i64, &now_i64],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+
+        Ok(IdempotencyClaim::Claimed { token })
+    }
+
+    fn complete_idempotency_key(
+        &self,
+        key: &str,
+        token: FencingToken,
+        response_body: &str,
+        status_code: u16,
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
+        let mut client = self.client.lock().unwrap();
+        let status_i32 = status_code as i32;
+        let now_i64 = now_ms as i64;
+        let token_i64 = token as i64;
+        let updated = client
+            .execute(
+                "UPDATE idempotency_keys
+                 SET status = 'completed', response_body = $1, status_code = $2, created_at_ms = $3
+                 WHERE key = $4 AND status = 'pending' AND fencing_token = $5",
+                &[&response_body, &status_i32, &now_i64, &key, &token_i64],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        if updated == 0 {
+            return Err(StorageError::StaleFencingToken(key.to_string()));
+        }
+        Ok(())
+    }
+
+    fn cleanup_expired_idempotency_keys(
+        &self,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<usize, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
+        let mut client = self.client.lock().unwrap();
+        let cutoff = now_ms.saturating_sub(ttl_ms) as i64;
+        let now_i64 = now_ms as i64;
+        let removed = client
+            .execute(
+                "DELETE FROM idempotency_keys
+                 WHERE (status = 'completed' AND created_at_ms <= $1)
+                    OR (status = 'pending' AND lease_until_ms <= $2)",
+                &[&cutoff, &now_i64],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        Ok(removed as usize)
+    }
+
     fn get_lots(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Vec<LotItem>, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
 
         let lot_rows: Vec<(i64, String, String, String)> = match dimension {
@@ -869,6 +1041,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn get_total_units(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Decimal, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
 
         let total_str: String = match dimension {
@@ -906,6 +1079,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn deplete_lots(&self, entity_id: &str, account_id: &str, units: Decimal, method: &CostMethod, dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>) -> Result<Decimal, StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
 
         let order = match method {
@@ -967,36 +1141,43 @@ impl StorageBackend for PostgresStorage {
                 .collect()
         };
 
+        let mut parsed_lots: Vec<(i64, Decimal, Decimal)> = Vec::with_capacity(lot_rows.len());
+        let mut available = Decimal::ZERO;
+        for (lot_id, units_str, cpu_str) in &lot_rows {
+            let lot_units = Decimal::from_str(units_str)
+                .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
+            let cpu = Decimal::from_str(cpu_str)
+                .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
+            available += lot_units;
+            parsed_lots.push((*lot_id, lot_units, cpu));
+        }
+
+        if units > available {
+            return Err(StorageError::Other(format!(
+                "Insufficient units: need {}, have {}",
+                units, available
+            )));
+        }
+
         if matches!(method, CostMethod::Average) {
-            // Calculate weighted average cost across all matching lots
-            let mut total_units = Decimal::ZERO;
-            let mut total_cost = Decimal::ZERO;
-            for (_, units_str, cpu_str) in &lot_rows {
-                let lot_units = Decimal::from_str(units_str)
-                    .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
-                let cpu = Decimal::from_str(cpu_str)
-                    .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
-                total_units += lot_units;
-                total_cost += lot_units * cpu;
-            }
+            let total_cost: Decimal = parsed_lots
+                .iter()
+                .map(|(_, lot_units, cpu)| *lot_units * *cpu)
+                .sum();
+            let avg_cost = if available > Decimal::ZERO {
+                total_cost / available
+            } else {
+                Decimal::ZERO
+            };
+            let cost_basis = (units * avg_cost).round_dp(2);
 
-            if total_units.is_zero() {
-                return Ok(Decimal::ZERO);
-            }
-
-            let avg_cost = total_cost / total_units;
             let mut remaining = units;
-            let mut cost_basis = Decimal::ZERO;
-
-            for (lot_id, units_str, _) in &lot_rows {
-                if remaining.is_zero() {
+            for (lot_id, lot_units, _) in &parsed_lots {
+                if remaining <= Decimal::ZERO {
                     break;
                 }
-                let lot_units = Decimal::from_str(units_str)
-                    .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
-                if lot_units <= remaining {
-                    remaining -= lot_units;
-                    cost_basis += lot_units * avg_cost;
+                if *lot_units <= remaining {
+                    remaining -= *lot_units;
                     client
                         .execute(
                             "UPDATE lots SET units_remaining = '0' WHERE id = $1",
@@ -1004,8 +1185,7 @@ impl StorageBackend for PostgresStorage {
                         )
                         .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 } else {
-                    cost_basis += remaining * avg_cost;
-                    let new_remaining = (lot_units - remaining).to_string();
+                    let new_remaining = (*lot_units - remaining).to_string();
                     remaining = Decimal::ZERO;
                     client
                         .execute(
@@ -1022,17 +1202,13 @@ impl StorageBackend for PostgresStorage {
             let mut remaining = units;
             let mut cost_basis = Decimal::ZERO;
 
-            for (lot_id, units_str, cpu_str) in &lot_rows {
-                if remaining.is_zero() {
+            for (lot_id, lot_units, cpu) in &parsed_lots {
+                if remaining <= Decimal::ZERO {
                     break;
                 }
-                let lot_units = Decimal::from_str(units_str)
-                    .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
-                let cpu = Decimal::from_str(cpu_str)
-                    .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
-                if lot_units <= remaining {
-                    remaining -= lot_units;
-                    cost_basis += lot_units * cpu;
+                if *lot_units <= remaining {
+                    remaining -= *lot_units;
+                    cost_basis += *lot_units * *cpu;
                     client
                         .execute(
                             "UPDATE lots SET units_remaining = '0' WHERE id = $1",
@@ -1040,8 +1216,8 @@ impl StorageBackend for PostgresStorage {
                         )
                         .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 } else {
-                    cost_basis += remaining * cpu;
-                    let new_remaining = (lot_units - remaining).to_string();
+                    cost_basis += remaining * *cpu;
+                    let new_remaining = (*lot_units - remaining).to_string();
                     remaining = Decimal::ZERO;
                     client
                         .execute(
@@ -1057,6 +1233,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn split_lots(&self, entity_id: &str, account_id: &str, new_per_old: Decimal, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<(), StorageError> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let ratio_str = new_per_old.to_string();
 
@@ -1096,6 +1273,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let result = client.query_opt(
             "SELECT unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
@@ -1111,6 +1289,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {
+        let _guard = self.tx_gate.operation_guard();
         let mut client = self.client.lock().unwrap();
         let result = client.query_opt(
             "SELECT unit_rate_id IS NOT NULL FROM accounts WHERE entity_id = $1 AND id = $2",

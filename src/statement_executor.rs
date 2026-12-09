@@ -4,13 +4,26 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use time::Date;
 
-use crate::{evaluator::{ExpressionEvaluator, QueryVariables, EvaluationError, ExpressionEvaluationContext}, ast::{Statement, JournalExpression, CreateCommand, self, AccountExpression, GetExpression, CreateRateExpression, SetCommand, SetRateExpression, AccrueCommand, Compounding, LedgerOperation, DistributeCommand, Period, SellCommand, SplitCommand}, storage::{StorageBackend, TransactionId, DEFAULT_ENTITY}, models::{write::{CreateJournalCommand, LedgerEntryCommand, CreateRateCommand, SetRateCommand}, DataValue}};
+use crate::{
+    ast::{
+        self, AccountExpression, AccrueCommand, Compounding, CreateCommand, CreateRateExpression,
+        DistributeCommand, GetExpression, JournalExpression, LedgerOperation, Period, SellCommand,
+        SetCommand, SetRateExpression, SplitCommand, Statement,
+    },
+    evaluator::{EvaluationError, ExpressionEvaluationContext, ExpressionEvaluator, QueryVariables},
+    models::{
+        write::{CreateJournalCommand, CreateRateCommand, LedgerEntryCommand, SetRateCommand},
+        DataValue,
+    },
+    storage::{FencingToken, StorageBackend, TransactionId, DEFAULT_ENTITY},
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionContext {
     pub effective_date: Date,
     pub variables: QueryVariables,
     pub transaction_id: Option<TransactionId>,
+    pub tx_stack: Vec<TransactionId>,
     pub entity_id: Arc<str>,
 }
 
@@ -20,8 +33,20 @@ impl ExecutionContext {
             effective_date,
             variables,
             transaction_id: None,
+            tx_stack: Vec::new(),
             entity_id: Arc::from(DEFAULT_ENTITY),
         }
+    }
+
+    pub fn push_tx(&mut self, tx_id: TransactionId) {
+        self.tx_stack.push(tx_id);
+        self.transaction_id = Some(tx_id);
+    }
+
+    pub fn pop_tx(&mut self) -> Option<TransactionId> {
+        let popped = self.tx_stack.pop();
+        self.transaction_id = self.tx_stack.last().copied();
+        popped
     }
 }
 
@@ -71,6 +96,10 @@ impl StatementExecutor {
         }
     }
 
+    pub fn storage(&self) -> &Arc<dyn StorageBackend> {
+        &self.storage
+    }
+
     pub fn list_entities(&self) -> Vec<Arc<str>> {
         self.storage.list_entities()
     }
@@ -107,17 +136,17 @@ impl StatementExecutor {
             },
             Statement::Begin => {
                 let tx_id = self.storage.begin_transaction()?;
-                context.transaction_id = Some(tx_id);
+                context.push_tx(tx_id);
                 ExecutionResult::new()
             },
             Statement::Commit => {
-                if let Some(tx_id) = context.transaction_id.take() {
+                if let Some(tx_id) = context.pop_tx() {
                     self.storage.commit_transaction(tx_id)?;
                 }
                 ExecutionResult::new()
             },
             Statement::Rollback => {
-                if let Some(tx_id) = context.transaction_id.take() {
+                if let Some(tx_id) = context.pop_tx() {
                     self.storage.rollback_transaction(tx_id)?;
                 }
                 ExecutionResult::new()
@@ -125,36 +154,105 @@ impl StatementExecutor {
         })
     }
 
-    /// Execute a batch of statements within an implicit transaction.
-    /// On any error, the entire batch is rolled back.
+    fn rollback_to_depth(&self, context: &mut ExecutionContext, target_depth: usize) {
+        while context.tx_stack.len() > target_depth {
+            if let Some(tx_id) = context.pop_tx() {
+                let _ = self.storage.rollback_transaction(tx_id);
+            }
+        }
+    }
+
+    fn commit_to_depth(
+        &self,
+        context: &mut ExecutionContext,
+        target_depth: usize,
+    ) -> Result<(), EvaluationError> {
+        while context.tx_stack.len() > target_depth {
+            if let Some(tx_id) = context.pop_tx() {
+                if let Err(e) = self.storage.commit_transaction(tx_id) {
+                    let _ = self.storage.rollback_transaction(tx_id);
+                    self.rollback_to_depth(context, target_depth);
+                    return Err(EvaluationError::StorageError(e));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute a batch of statements within an implicit outer transaction.
+    /// Explicit `BEGIN`/`COMMIT`/`ROLLBACK` statements inside the script operate
+    /// as nested savepoints. On any error, all open savepoints and the outer
+    /// transaction are rolled back atomically.
     pub fn execute_script(&self, context: &mut ExecutionContext, statements: &[Statement]) -> Result<Vec<ExecutionResult>, EvaluationError> {
+        let entry_depth = context.tx_stack.len();
         let tx_id = self.storage.begin_transaction()?;
-        context.transaction_id = Some(tx_id);
+        context.push_tx(tx_id);
 
         let mut results = Vec::new();
         for statement in statements {
             match self.execute(context, statement) {
                 Ok(result) => results.push(result),
                 Err(e) => {
-                    // If explicit transaction commands changed the tx_id, use whatever is current
-                    if let Some(active_tx) = context.transaction_id.take() {
-                        let _ = self.storage.rollback_transaction(active_tx);
-                    } else {
-                        // The implicit transaction may have been committed/replaced by explicit tx commands
-                        // Try to rollback the original implicit tx
-                        let _ = self.storage.rollback_transaction(tx_id);
-                    }
+                    self.rollback_to_depth(context, entry_depth);
                     return Err(e);
                 }
             }
         }
 
-        // Commit the implicit transaction if still active
-        if let Some(active_tx) = context.transaction_id.take() {
-            self.storage.commit_transaction(active_tx)?;
+        self.commit_to_depth(context, entry_depth)?;
+        Ok(results)
+    }
+
+    /// Execute a script and atomically finalize an idempotency key with its
+    /// fencing token in the SAME database transaction (DB tx 2 of
+    /// `specs/tla/CrashSafeIdempotency.tla`).
+    ///
+    /// If the fencing token is stale (e.g., the worker stalled past its lease
+    /// and a peer reclaimed the key), the entire script is rolled back cleanly
+    /// and `EvaluationError::StorageError(StorageError::StaleFencingToken)` is
+    /// returned without posting any duplicate journals.
+    pub fn execute_script_fenced<F>(
+        &self,
+        context: &mut ExecutionContext,
+        statements: &[Statement],
+        idempotency_key: &str,
+        fencing_token: FencingToken,
+        now_ms: u64,
+        build_response: F,
+    ) -> Result<(Vec<ExecutionResult>, String, u16), EvaluationError>
+    where
+        F: FnOnce(&[ExecutionResult]) -> (String, u16),
+    {
+        let entry_depth = context.tx_stack.len();
+        let tx_id = self.storage.begin_transaction()?;
+        context.push_tx(tx_id);
+
+        let mut results = Vec::new();
+        for statement in statements {
+            match self.execute(context, statement) {
+                Ok(result) => results.push(result),
+                Err(e) => {
+                    self.rollback_to_depth(context, entry_depth);
+                    return Err(e);
+                }
+            }
         }
 
-        Ok(results)
+        let (response_body, status_code) = build_response(&results);
+
+        if let Err(e) = self.storage.complete_idempotency_key(
+            idempotency_key,
+            fencing_token,
+            &response_body,
+            status_code,
+            now_ms,
+        ) {
+            self.rollback_to_depth(context, entry_depth);
+            return Err(EvaluationError::StorageError(e));
+        }
+
+        self.commit_to_depth(context, entry_depth)?;
+        Ok((results, response_body, status_code))
     }
 
     fn create_journal(&self, context: &ExecutionContext, journal: &JournalExpression) -> Result<ExecutionResult, EvaluationError> {

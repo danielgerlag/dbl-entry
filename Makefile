@@ -1,7 +1,9 @@
 .PHONY: build build-release build-ui build-all test test-all lint fmt fmt-check \
-       check run run-release run-ui demo docker docker-run bench clean help
+       check tla tla-trace run run-release run-ui demo docker docker-run bench clean help
 
 DBLENTRY_PORT ?= 3001
+TLA_VERSION ?= v1.8.0
+TLA_CACHE_DIR ?= $(or $(TMPDIR),/tmp)/dblentry-tla
 
 # Default target
 help: ## Show available targets
@@ -12,6 +14,8 @@ help: ## Show available targets
 	@echo   build-all      Build both backend and UI
 	@echo   test           Run Rust tests
 	@echo   test-all       Run all tests including Postgres
+	@echo   tla            Run TLC model checker on specs/tla/*.tla
+	@echo   tla-trace      Emit Rust execution traces and validate them with TLC
 	@echo   lint           Run clippy linter
 	@echo   fmt            Format Rust code
 	@echo   fmt-check      Check Rust code formatting
@@ -60,6 +64,57 @@ fmt-check:
 	cargo fmt --all -- --check
 
 check: fmt-check lint test
+
+tla:
+	@mkdir -p "$(TLA_CACHE_DIR)"
+	@if [ ! -f "$(TLA_CACHE_DIR)/tla2tools.jar" ]; then \
+		curl -fsSL -o "$(TLA_CACHE_DIR)/tla2tools.jar" \
+			"https://github.com/tlaplus/tlaplus/releases/download/$(TLA_VERSION)/tla2tools.jar"; \
+	fi
+	@for spec in TransactionIsolation CrashSafeIdempotency; do \
+		echo "=== Checking $$spec.tla ==="; \
+		if command -v java >/dev/null 2>&1; then \
+			java -XX:+UseParallelGC -cp "$(TLA_CACHE_DIR)/tla2tools.jar" tlc2.TLC \
+				-workers auto -deadlock -metadir "$(TLA_CACHE_DIR)/meta-$$spec" \
+				-config "specs/tla/$$spec.cfg" "specs/tla/$$spec.tla"; \
+		else \
+			docker run --rm \
+				-v "$(TLA_CACHE_DIR):/tla:ro" \
+				-v "$(CURDIR)/specs/tla:/specs:ro" \
+				eclipse-temurin:21-jre-alpine \
+				java -XX:+UseParallelGC -cp /tla/tla2tools.jar tlc2.TLC \
+				-workers auto -deadlock -metadir "/tmp/meta-$$spec" \
+				-config "/specs/$$spec.cfg" "/specs/$$spec.tla"; \
+		fi; \
+	done
+
+tla-trace:
+	@mkdir -p "$(TLA_CACHE_DIR)/traces"
+	@if [ ! -f "$(TLA_CACHE_DIR)/tla2tools.jar" ]; then \
+		curl -fsSL -o "$(TLA_CACHE_DIR)/tla2tools.jar" \
+			"https://github.com/tlaplus/tlaplus/releases/download/$(TLA_VERSION)/tla2tools.jar"; \
+	fi
+	DBLENTRY_TRACE_DIR="$(TLA_CACHE_DIR)/traces" cargo test --test protocol_verification test_emit_tla_traces_ -- --nocapture
+	@for backend in memory sqlite; do \
+		bdir="$(TLA_CACHE_DIR)/traces/$$backend"; \
+		cp specs/tla/*.tla specs/tla/*.cfg "$$bdir/"; \
+		for spec in TransactionIsolationTrace CrashSafeIdempotencyTrace; do \
+			echo "=== Validating $$backend trace against $$spec.tla ==="; \
+			if command -v java >/dev/null 2>&1; then \
+				java -XX:+UseParallelGC -cp "$(TLA_CACHE_DIR)/tla2tools.jar" tlc2.TLC \
+					-workers auto -deadlock -metadir "$(TLA_CACHE_DIR)/meta-$$backend-$$spec" \
+					-config "$$bdir/$$spec.cfg" "$$bdir/$$spec.tla"; \
+			else \
+				docker run --rm \
+					-v "$(TLA_CACHE_DIR):/tla:ro" \
+					-v "$$bdir:/work:ro" \
+					eclipse-temurin:21-jre-alpine \
+					java -XX:+UseParallelGC -cp /tla/tla2tools.jar tlc2.TLC \
+					-workers auto -deadlock -metadir "/tmp/meta-$$backend-$$spec" \
+					-config "/work/$$spec.cfg" "/work/$$spec.tla"; \
+			fi; \
+		done; \
+	done
 
 # ---------------------------------------------------------------------------
 # Run
