@@ -12,6 +12,7 @@ pub mod lexer;
 pub mod models;
 pub mod statement_executor;
 pub mod storage;
+pub mod tla_trace;
 
 // Re-export core types for convenience
 pub use dblentry_core;

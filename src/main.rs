@@ -18,7 +18,6 @@ use dblentry::auth::auth_middleware;
 use dblentry::config::{CliArgs, Config};
 use dblentry::functions::{Statement, TrialBalance};
 use dblentry::grpc::{pb::dbl_entry_server::DblEntryServer, DblEntryService};
-use dblentry::idempotency::IdempotencyStore;
 use dblentry::{
     display::format_execution_result,
     evaluator::{ExpressionEvaluator, QueryVariables},
@@ -29,7 +28,7 @@ use dblentry::{
     },
     lexer,
     statement_executor::{ExecutionContext, StatementExecutor},
-    storage::StorageBackend,
+    storage::{current_time_ms, StorageBackend},
 };
 use dblentry_memory::InMemoryStorage;
 use dblentry_postgres::PostgresStorage;
@@ -204,13 +203,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let auth_config = Arc::new(config.auth.clone());
 
-    let idempotency_store = Arc::new(IdempotencyStore::new(86400));
-    let idem_clone = idempotency_store.clone();
+    let storage_cleanup = storage.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             interval.tick().await;
-            idem_clone.cleanup_expired();
+            let _ = storage_cleanup.cleanup_expired_idempotency_keys(86_400_000, current_time_ms());
         }
     });
 
@@ -241,7 +239,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state.clone())
         .layer(middleware::from_fn(auth_middleware))
         .layer(Extension(auth_config))
-        .layer(Extension(idempotency_store))
         .layer(Extension(SchemaState {
             storage: storage.clone(),
             function_registry: function_registry.clone(),

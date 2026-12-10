@@ -15,4 +15,7 @@ pub use models::{
     AccountExpression, AccountType, CostMethod, DataValue, Lot, LotItem, StatementTxn,
     TrialBalanceItem,
 };
-pub use storage::{StorageBackend, StorageError, TransactionId};
+pub use storage::{
+    current_time_ms, FencingToken, IdempotencyClaim, StorageBackend, StorageError, TransactionId,
+    TxGate,
+};

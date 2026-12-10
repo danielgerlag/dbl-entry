@@ -21,7 +21,7 @@ use crate::{
         write::{CreateJournalCommand, CreateRateCommand, LedgerEntryCommand, SetRateCommand},
         DataValue,
     },
-    storage::{StorageBackend, TransactionId, DEFAULT_ENTITY},
+    storage::{FencingToken, StorageBackend, TransactionId, DEFAULT_ENTITY},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +29,7 @@ pub struct ExecutionContext {
     pub effective_date: Date,
     pub variables: QueryVariables,
     pub transaction_id: Option<TransactionId>,
+    pub tx_stack: Vec<TransactionId>,
     pub entity_id: Arc<str>,
 }
 
@@ -38,8 +39,20 @@ impl ExecutionContext {
             effective_date,
             variables,
             transaction_id: None,
+            tx_stack: Vec::new(),
             entity_id: Arc::from(DEFAULT_ENTITY),
         }
+    }
+
+    pub fn push_tx(&mut self, tx_id: TransactionId) {
+        self.tx_stack.push(tx_id);
+        self.transaction_id = Some(tx_id);
+    }
+
+    pub fn pop_tx(&mut self) -> Option<TransactionId> {
+        let popped = self.tx_stack.pop();
+        self.transaction_id = self.tx_stack.last().copied();
+        popped
     }
 }
 
@@ -85,6 +98,59 @@ pub struct StatementExecutor {
     storage: Arc<dyn StorageBackend>,
 }
 
+/// Unwind-safe RAII guard for script-owned transaction frames.
+/// Rolls back all frames pushed above `entry_depth` on early error return,
+/// failed commit, or panic unwinding so backend transactions and `TxGate`
+/// ownership are never leaked.
+struct ScriptTxGuard<'a> {
+    storage: &'a dyn StorageBackend,
+    context: &'a mut ExecutionContext,
+    entry_depth: usize,
+    committed: bool,
+}
+
+impl<'a> ScriptTxGuard<'a> {
+    fn begin(
+        storage: &'a dyn StorageBackend,
+        context: &'a mut ExecutionContext,
+    ) -> Result<Self, EvaluationError> {
+        let entry_depth = context.tx_stack.len();
+        let tx_id = storage.begin_transaction()?;
+        context.push_tx(tx_id);
+        Ok(Self {
+            storage,
+            context,
+            entry_depth,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), EvaluationError> {
+        while self.context.tx_stack.len() > self.entry_depth {
+            if let Some(&tx_id) = self.context.tx_stack.last() {
+                // Keep tx_id on tx_stack until commit succeeds so Drop rolls it
+                // back while transaction ownership is still retained.
+                self.storage.commit_transaction(tx_id)?;
+                self.context.pop_tx();
+            }
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ScriptTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            while self.context.tx_stack.len() > self.entry_depth {
+                if let Some(tx_id) = self.context.pop_tx() {
+                    let _ = self.storage.rollback_transaction(tx_id);
+                }
+            }
+        }
+    }
+}
+
 impl StatementExecutor {
     pub fn new(
         expression_evaluator: Arc<ExpressionEvaluator>,
@@ -94,6 +160,10 @@ impl StatementExecutor {
             expression_evaluator,
             storage,
         }
+    }
+
+    pub fn storage(&self) -> &Arc<dyn StorageBackend> {
+        &self.storage
     }
 
     pub fn list_entities(&self) -> Vec<Arc<str>> {
@@ -136,17 +206,18 @@ impl StatementExecutor {
             }
             Statement::Begin => {
                 let tx_id = self.storage.begin_transaction()?;
-                context.transaction_id = Some(tx_id);
+                context.push_tx(tx_id);
                 ExecutionResult::new()
             }
             Statement::Commit => {
-                if let Some(tx_id) = context.transaction_id.take() {
+                if let Some(&tx_id) = context.tx_stack.last() {
                     self.storage.commit_transaction(tx_id)?;
+                    context.pop_tx();
                 }
                 ExecutionResult::new()
             }
             Statement::Rollback => {
-                if let Some(tx_id) = context.transaction_id.take() {
+                if let Some(tx_id) = context.pop_tx() {
                     self.storage.rollback_transaction(tx_id)?;
                 }
                 ExecutionResult::new()
@@ -154,40 +225,77 @@ impl StatementExecutor {
         })
     }
 
-    /// Execute a batch of statements within an implicit transaction.
-    /// On any error, the entire batch is rolled back.
+    fn execute_script_statements(
+        &self,
+        guard: &mut ScriptTxGuard<'_>,
+        statements: &[Statement],
+    ) -> Result<Vec<ExecutionResult>, EvaluationError> {
+        let mut results = Vec::new();
+        for statement in statements {
+            if matches!(statement, Statement::Commit | Statement::Rollback)
+                && guard.context.tx_stack.len() <= guard.entry_depth + 1
+            {
+                return Err(EvaluationError::StorageError(
+                    crate::storage::StorageError::NoActiveTransaction,
+                ));
+            }
+            let result = self.execute(guard.context, statement)?;
+            results.push(result);
+        }
+        Ok(results)
+    }
+
+    /// Execute a batch of statements within an implicit outer transaction.
+    /// Explicit `BEGIN`/`COMMIT`/`ROLLBACK` statements inside the script operate
+    /// as nested savepoints; unmatched `COMMIT`/`ROLLBACK` targeting the implicit
+    /// outer transaction is rejected. On any error or panic unwind, all open
+    /// savepoints and the outer transaction are rolled back atomically.
     pub fn execute_script(
         &self,
         context: &mut ExecutionContext,
         statements: &[Statement],
     ) -> Result<Vec<ExecutionResult>, EvaluationError> {
-        let tx_id = self.storage.begin_transaction()?;
-        context.transaction_id = Some(tx_id);
-
-        let mut results = Vec::new();
-        for statement in statements {
-            match self.execute(context, statement) {
-                Ok(result) => results.push(result),
-                Err(e) => {
-                    // If explicit transaction commands changed the tx_id, use whatever is current
-                    if let Some(active_tx) = context.transaction_id.take() {
-                        let _ = self.storage.rollback_transaction(active_tx);
-                    } else {
-                        // The implicit transaction may have been committed/replaced by explicit tx commands
-                        // Try to rollback the original implicit tx
-                        let _ = self.storage.rollback_transaction(tx_id);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-
-        // Commit the implicit transaction if still active
-        if let Some(active_tx) = context.transaction_id.take() {
-            self.storage.commit_transaction(active_tx)?;
-        }
-
+        let mut guard = ScriptTxGuard::begin(self.storage.as_ref(), context)?;
+        let results = self.execute_script_statements(&mut guard, statements)?;
+        guard.commit()?;
         Ok(results)
+    }
+
+    /// Execute a script and atomically finalize an idempotency key with its
+    /// fencing token in the SAME database transaction (DB tx 2 of
+    /// `specs/tla/CrashSafeIdempotency.tla`).
+    ///
+    /// If the fencing token is stale (e.g., the worker stalled past its lease
+    /// and a peer reclaimed the key), or if an unmatched `COMMIT`/`ROLLBACK` or
+    /// panic occurs, the entire script is rolled back cleanly without posting
+    /// any duplicate journals.
+    pub fn execute_script_fenced<F>(
+        &self,
+        context: &mut ExecutionContext,
+        statements: &[Statement],
+        idempotency_key: &str,
+        fencing_token: FencingToken,
+        now_ms: u64,
+        build_response: F,
+    ) -> Result<(Vec<ExecutionResult>, String, u16), EvaluationError>
+    where
+        F: FnOnce(&[ExecutionResult]) -> (String, u16),
+    {
+        let mut guard = ScriptTxGuard::begin(self.storage.as_ref(), context)?;
+        let results = self.execute_script_statements(&mut guard, statements)?;
+
+        let (response_body, status_code) = build_response(&results);
+
+        self.storage.complete_idempotency_key(
+            idempotency_key,
+            fencing_token,
+            &response_body,
+            status_code,
+            now_ms,
+        )?;
+
+        guard.commit()?;
+        Ok((results, response_body, status_code))
     }
 
     fn create_journal(
