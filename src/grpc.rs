@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub mod pb {
+    #![allow(clippy::result_large_err, clippy::double_must_use)]
     tonic::include_proto!("dblentry.v1");
 }
 
