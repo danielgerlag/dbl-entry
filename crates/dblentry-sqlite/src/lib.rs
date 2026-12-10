@@ -8,16 +8,15 @@ use std::{
     },
 };
 
-use rust_decimal::Decimal;
 use rusqlite::{params, Connection};
+use rust_decimal::Decimal;
 use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
 use dblentry_core::{
-    AccountExpression, AccountType, CostMethod, LotItem,
-    CreateJournalCommand, CreateRateCommand, LedgerEntryCommand, SetRateCommand,
-    DataValue, StatementTxn,
-    StorageBackend, StorageError, TransactionId,
+    AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
+    LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError,
+    TransactionId,
 };
 
 pub struct SqliteStorage {
@@ -245,9 +244,7 @@ impl StorageBackend for SqliteStorage {
 
     fn list_entities(&self) -> Vec<Arc<str>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT id FROM entities ORDER BY id")
-            .unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM entities ORDER BY id").unwrap();
         let rows = stmt
             .query_map([], |row| {
                 let id: String = row.get(0)?;
@@ -269,7 +266,11 @@ impl StorageBackend for SqliteStorage {
         count > 0
     }
 
-    fn create_account(&self, entity_id: &str, account: &AccountExpression) -> Result<(), StorageError> {
+    fn create_account(
+        &self,
+        entity_id: &str,
+        account: &AccountExpression,
+    ) -> Result<(), StorageError> {
         let conn = self.conn.lock().unwrap();
         let unit_rate_id = account.unit_rate_id.as_ref().map(|s| s.to_string());
         let rows = conn.execute(
@@ -317,7 +318,11 @@ impl StorageBackend for SqliteStorage {
         }
     }
 
-    fn create_journal(&self, entity_id: &str, command: &CreateJournalCommand) -> Result<(), StorageError> {
+    fn create_journal(
+        &self,
+        entity_id: &str,
+        command: &CreateJournalCommand,
+    ) -> Result<(), StorageError> {
         let conn = self.conn.lock().unwrap();
         let jid = Uuid::new_v4().to_string();
         let seq = Self::next_sequence(&conn)?;
@@ -340,8 +345,12 @@ impl StorageBackend for SqliteStorage {
         // Look up account types for sign adjustment
         for entry in &command.ledger_entries {
             let (account_id, raw_amount) = match entry {
-                LedgerEntryCommand::Debit { account_id, amount, .. } => (account_id, *amount),
-                LedgerEntryCommand::Credit { account_id, amount, .. } => (account_id, -*amount),
+                LedgerEntryCommand::Debit {
+                    account_id, amount, ..
+                } => (account_id, *amount),
+                LedgerEntryCommand::Credit {
+                    account_id, amount, ..
+                } => (account_id, -*amount),
             };
 
             // Get account type for sign convention
@@ -380,12 +389,19 @@ impl StorageBackend for SqliteStorage {
             }
 
             // Handle lot creation for debits with units
-            if let LedgerEntryCommand::Debit { account_id, amount, units: Some(unit_count) } = entry {
-                let unit_rate_id: Option<String> = conn.query_row(
-                    "SELECT unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
-                    params![entity_id, account_id.as_ref()],
-                    |row| row.get(0),
-                ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            if let LedgerEntryCommand::Debit {
+                account_id,
+                amount,
+                units: Some(unit_count),
+            } = entry
+            {
+                let unit_rate_id: Option<String> = conn
+                    .query_row(
+                        "SELECT unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
+                        params![entity_id, account_id.as_ref()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
                 if unit_rate_id.is_some() {
                     let cost_per_unit = if !unit_count.is_zero() {
@@ -409,12 +425,19 @@ impl StorageBackend for SqliteStorage {
             }
 
             // Handle lot depletion for credits with units (FIFO)
-            if let LedgerEntryCommand::Credit { account_id, units: Some(unit_count), .. } = entry {
-                let unit_rate_id: Option<String> = conn.query_row(
-                    "SELECT unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
-                    params![entity_id, account_id.as_ref()],
-                    |row| row.get(0),
-                ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            if let LedgerEntryCommand::Credit {
+                account_id,
+                units: Some(unit_count),
+                ..
+            } = entry
+            {
+                let unit_rate_id: Option<String> = conn
+                    .query_row(
+                        "SELECT unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
+                        params![entity_id, account_id.as_ref()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
                 if unit_rate_id.is_some() {
                     let mut remaining = *unit_count;
@@ -423,12 +446,14 @@ impl StorageBackend for SqliteStorage {
                         let mut stmt = conn.prepare(
                             "SELECT id, units_remaining FROM lots WHERE entity_id = ?1 AND account_id = ?2 AND CAST(units_remaining AS REAL) > 0 ORDER BY date ASC"
                         ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                        let rows = stmt.query_map(
-                            params![entity_id, account_id.as_ref()],
-                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-                        ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                        let rows = stmt
+                            .query_map(params![entity_id, account_id.as_ref()], |row| {
+                                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                         for row in rows {
-                            lot_rows.push(row.map_err(|e| StorageError::DatabaseError(e.to_string()))?);
+                            lot_rows
+                                .push(row.map_err(|e| StorageError::DatabaseError(e.to_string()))?);
                         }
                     }
 
@@ -436,21 +461,24 @@ impl StorageBackend for SqliteStorage {
                         if remaining.is_zero() {
                             break;
                         }
-                        let lot_units = Decimal::from_str(&units_str)
-                            .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
+                        let lot_units = Decimal::from_str(&units_str).map_err(|e| {
+                            StorageError::DatabaseError(format!("Invalid decimal: {}", e))
+                        })?;
                         if lot_units <= remaining {
                             remaining -= lot_units;
                             conn.execute(
                                 "UPDATE lots SET units_remaining = '0' WHERE id = ?1",
                                 params![lot_id],
-                            ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                            )
+                            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                         } else {
                             let new_remaining = lot_units - remaining;
                             remaining = Decimal::ZERO;
                             conn.execute(
                                 "UPDATE lots SET units_remaining = ?1 WHERE id = ?2",
                                 params![new_remaining.to_string(), lot_id],
-                            ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                            )
+                            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                         }
                     }
                 }
@@ -493,22 +521,32 @@ impl StorageBackend for SqliteStorage {
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3
                        AND led.dimension_key = ?4 AND (led.dimension_value = ?5 OR led.dimension_value LIKE ?6 || '/%' ESCAPE '\\')"
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                let val: String = stmt.query_row(
-                    params![entity_id, account_id, date_str, dim_key.as_ref(), dim_val_str, escape_like(&dim_val_str)],
-                    |row| row.get(0),
-                ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                let val: String = stmt
+                    .query_row(
+                        params![
+                            entity_id,
+                            account_id,
+                            date_str,
+                            dim_key.as_ref(),
+                            dim_val_str,
+                            escape_like(&dim_val_str)
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
             }
             None => {
-                let mut stmt = conn.prepare(
-                    "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
                      FROM ledger_entries le
-                     WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3"
-                ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                let val: String = stmt.query_row(
-                    params![entity_id, account_id, date_str],
-                    |row| row.get(0),
-                ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                     WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3",
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                let val: String = stmt
+                    .query_row(params![entity_id, account_id, date_str], |row| row.get(0))
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
             }
         };
@@ -573,13 +611,15 @@ impl StorageBackend for SqliteStorage {
                 Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
             }
             None => {
-                let val: String = conn.query_row(
-                    "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                let val: String = conn
+                    .query_row(
+                        "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
                      FROM ledger_entries le
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3",
-                    params![entity_id, account_id, date_to_str(balance_date)],
-                    |row| row.get(0),
-                ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                        params![entity_id, account_id, date_to_str(balance_date)],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
             }
         };
@@ -606,41 +646,46 @@ impl StorageBackend for SqliteStorage {
             ),
         };
 
-        let mut stmt = conn.prepare(&query).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(&query)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
-        let row_mapper = |row: &rusqlite::Row| -> rusqlite::Result<(String, String, String, String)> {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        };
+        let row_mapper =
+            |row: &rusqlite::Row| -> rusqlite::Result<(String, String, String, String)> {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            };
 
         let rows: Vec<(String, String, String, String)> = match dimension {
             Some((dim_key, dim_val)) => {
                 let dim_val_str = data_value_to_str(dim_val);
                 stmt.query_map(
-                    params![entity_id, account_id, from_str, to_str, dim_key.as_ref(), dim_val_str, escape_like(&dim_val_str)],
+                    params![
+                        entity_id,
+                        account_id,
+                        from_str,
+                        to_str,
+                        dim_key.as_ref(),
+                        dim_val_str,
+                        escape_like(&dim_val_str)
+                    ],
                     row_mapper,
                 )
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?
             }
-            None => {
-                stmt.query_map(
-                    params![entity_id, account_id, from_str, to_str],
-                    row_mapper,
-                )
+            None => stmt
+                .query_map(params![entity_id, account_id, from_str, to_str], row_mapper)
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?
-            }
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?,
         };
 
         let mut result = Vec::new();
         for (jid_str, date_str_row, desc, amt_str) in rows {
             let amount = Decimal::from_str(&amt_str).unwrap_or(Decimal::ZERO);
             opening_balance += amount;
-            let journal_id = Uuid::parse_str(&jid_str)
-                .map(|u| u.as_u128())
-                .unwrap_or(0);
+            let journal_id = Uuid::parse_str(&jid_str).map(|u| u.as_u128()).unwrap_or(0);
             result.push(StatementTxn {
                 journal_id,
                 date: str_to_date(&date_str_row),
@@ -663,19 +708,28 @@ impl StorageBackend for SqliteStorage {
     ) -> Result<HashSet<Arc<DataValue>>, StorageError> {
         let conn = self.conn.lock().unwrap();
 
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT led.dimension_value
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT led.dimension_value
              FROM ledger_entries le
              JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
              WHERE le.entity_id = ?1 AND le.account_id = ?2 AND led.dimension_key = ?3
-               AND le.date >= ?4 AND le.date <= ?5"
-        ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+               AND le.date >= ?4 AND le.date <= ?5",
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
-        let rows = stmt.query_map(
-            params![entity_id, account_id, dimension_key.as_ref(), date_to_str(from), date_to_str(to)],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    entity_id,
+                    account_id,
+                    dimension_key.as_ref(),
+                    date_to_str(from),
+                    date_to_str(to)
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         let mut result = HashSet::new();
         for row in rows {
@@ -756,7 +810,12 @@ impl StorageBackend for SqliteStorage {
         Ok(())
     }
 
-    fn get_lots(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Vec<LotItem>, StorageError> {
+    fn get_lots(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Vec<LotItem>, StorageError> {
         let conn = self.conn.lock().unwrap();
 
         let lot_rows: Vec<(i64, String, String, String)> = match dimension {
@@ -772,13 +831,20 @@ impl StorageBackend for SqliteStorage {
                        )
                      ORDER BY l.date ASC"
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                let rows = stmt.query_map(
-                    params![entity_id, account_id, dim_key.as_ref(), dim_val_str, escape_like(&dim_val_str)],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            entity_id,
+                            account_id,
+                            dim_key.as_ref(),
+                            dim_val_str,
+                            escape_like(&dim_val_str)
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 rows
             }
             None => {
@@ -787,13 +853,13 @@ impl StorageBackend for SqliteStorage {
                      WHERE l.entity_id = ?1 AND l.account_id = ?2 AND CAST(l.units_remaining AS REAL) > 0
                      ORDER BY l.date ASC"
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                let rows = stmt.query_map(
-                    params![entity_id, account_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![entity_id, account_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 rows
             }
         };
@@ -807,16 +873,22 @@ impl StorageBackend for SqliteStorage {
 
             // Fetch dimensions for this lot
             let mut dims = BTreeMap::new();
-            let mut dim_stmt = conn.prepare(
-                "SELECT dimension_key, dimension_value FROM lot_dimensions WHERE lot_id = ?1"
-            ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            let dim_rows = dim_stmt.query_map(
-                params![lot_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let mut dim_stmt = conn
+                .prepare(
+                    "SELECT dimension_key, dimension_value FROM lot_dimensions WHERE lot_id = ?1",
+                )
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let dim_rows = dim_stmt
+                .query_map(params![lot_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             for dim_row in dim_rows {
                 let (k, v) = dim_row.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                dims.insert(Arc::from(k.as_str()), Arc::new(DataValue::String(Arc::from(v.as_str()))));
+                dims.insert(
+                    Arc::from(k.as_str()),
+                    Arc::new(DataValue::String(Arc::from(v.as_str()))),
+                );
             }
 
             result.push(LotItem {
@@ -831,7 +903,12 @@ impl StorageBackend for SqliteStorage {
         Ok(result)
     }
 
-    fn get_total_units(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Decimal, StorageError> {
+    fn get_total_units(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Decimal, StorageError> {
         let conn = self.conn.lock().unwrap();
 
         let total_str: String = match dimension {
@@ -863,7 +940,14 @@ impl StorageBackend for SqliteStorage {
             .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))
     }
 
-    fn deplete_lots(&self, entity_id: &str, account_id: &str, units: Decimal, method: &CostMethod, dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>) -> Result<Decimal, StorageError> {
+    fn deplete_lots(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        units: Decimal,
+        method: &CostMethod,
+        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
+    ) -> Result<Decimal, StorageError> {
         let conn = self.conn.lock().unwrap();
 
         let order = match method {
@@ -874,18 +958,20 @@ impl StorageBackend for SqliteStorage {
 
         // Build query with optional dimension filtering
         let lot_rows: Vec<(i64, String, String)> = if dimensions.is_empty() {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT id, units_remaining, cost_per_unit FROM lots
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT id, units_remaining, cost_per_unit FROM lots
                  WHERE entity_id = ?1 AND account_id = ?2 AND CAST(units_remaining AS REAL) > 0
                  ORDER BY date {order}"
-            )).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            let rows = stmt.query_map(
-                params![entity_id, account_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                ))
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![entity_id, account_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             rows
         } else {
             // Build dimension filter: all dimension key/value pairs must match (prefix)
@@ -905,7 +991,9 @@ impl StorageBackend for SqliteStorage {
                 dim_conditions.join(" AND ")
             );
 
-            let mut stmt = conn.prepare(&query).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let mut stmt = conn
+                .prepare(&query)
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
             // Build params: entity_id + account_id + pairs of (key, value, escaped_value)
             let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -917,15 +1005,16 @@ impl StorageBackend for SqliteStorage {
                 param_values.push(Box::new(val_str.clone()));
                 param_values.push(Box::new(escape_like(&val_str)));
             }
-            let param_refs: Vec<&dyn rusqlite::types::ToSql> = param_values.iter().map(|p| p.as_ref()).collect();
+            let param_refs: Vec<&dyn rusqlite::types::ToSql> =
+                param_values.iter().map(|p| p.as_ref()).collect();
 
-            let rows = stmt.query_map(
-                param_refs.as_slice(),
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let rows = stmt
+                .query_map(param_refs.as_slice(), |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             rows
         };
 
@@ -962,7 +1051,8 @@ impl StorageBackend for SqliteStorage {
                     conn.execute(
                         "UPDATE lots SET units_remaining = '0' WHERE id = ?1",
                         params![lot_id],
-                    ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 } else {
                     cost_basis += remaining * avg_cost;
                     let new_remaining = lot_units - remaining;
@@ -970,7 +1060,8 @@ impl StorageBackend for SqliteStorage {
                     conn.execute(
                         "UPDATE lots SET units_remaining = ?1 WHERE id = ?2",
                         params![new_remaining.to_string(), lot_id],
-                    ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 }
             }
 
@@ -994,7 +1085,8 @@ impl StorageBackend for SqliteStorage {
                     conn.execute(
                         "UPDATE lots SET units_remaining = '0' WHERE id = ?1",
                         params![lot_id],
-                    ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 } else {
                     cost_basis += remaining * cpu;
                     let new_remaining = lot_units - remaining;
@@ -1002,7 +1094,8 @@ impl StorageBackend for SqliteStorage {
                     conn.execute(
                         "UPDATE lots SET units_remaining = ?1 WHERE id = ?2",
                         params![new_remaining.to_string(), lot_id],
-                    ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                    )
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 }
             }
 
@@ -1010,7 +1103,13 @@ impl StorageBackend for SqliteStorage {
         }
     }
 
-    fn split_lots(&self, entity_id: &str, account_id: &str, new_per_old: Decimal, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<(), StorageError> {
+    fn split_lots(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        new_per_old: Decimal,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError> {
         let conn = self.conn.lock().unwrap();
 
         match dimension {
@@ -1078,18 +1177,24 @@ mod tests {
 
         // Create accounts
         storage
-            .create_account("default", &AccountExpression {
-                id: Arc::from("bank"),
-                account_type: AccountType::Asset,
-                unit_rate_id: None,
-            })
+            .create_account(
+                "default",
+                &AccountExpression {
+                    id: Arc::from("bank"),
+                    account_type: AccountType::Asset,
+                    unit_rate_id: None,
+                },
+            )
             .unwrap();
         storage
-            .create_account("default", &AccountExpression {
-                id: Arc::from("equity"),
-                account_type: AccountType::Equity,
-                unit_rate_id: None,
-            })
+            .create_account(
+                "default",
+                &AccountExpression {
+                    id: Arc::from("equity"),
+                    account_type: AccountType::Equity,
+                    unit_rate_id: None,
+                },
+            )
             .unwrap();
 
         // Create journal
@@ -1115,9 +1220,7 @@ mod tests {
         storage.create_journal("default", &cmd).unwrap();
 
         // Check balance
-        let bal = storage
-            .get_balance("default", "bank", date, None)
-            .unwrap();
+        let bal = storage.get_balance("default", "bank", date, None).unwrap();
         assert_eq!(bal, Decimal::from(1000));
 
         let eq_bal = storage
@@ -1131,42 +1234,51 @@ mod tests {
         let storage = SqliteStorage::new(":memory:").unwrap();
 
         storage
-            .create_account("default", &AccountExpression {
-                id: Arc::from("bank"),
-                account_type: AccountType::Asset,
-                unit_rate_id: None,
-            })
+            .create_account(
+                "default",
+                &AccountExpression {
+                    id: Arc::from("bank"),
+                    account_type: AccountType::Asset,
+                    unit_rate_id: None,
+                },
+            )
             .unwrap();
         storage
-            .create_account("default", &AccountExpression {
-                id: Arc::from("equity"),
-                account_type: AccountType::Equity,
-                unit_rate_id: None,
-            })
+            .create_account(
+                "default",
+                &AccountExpression {
+                    id: Arc::from("equity"),
+                    account_type: AccountType::Equity,
+                    unit_rate_id: None,
+                },
+            )
             .unwrap();
 
         let date = Date::from_calendar_date(2023, Month::January, 1).unwrap();
 
         let tx_id = storage.begin_transaction().unwrap();
         storage
-            .create_journal("default", &CreateJournalCommand {
-                date,
-                description: Arc::from("Test"),
-                amount: Decimal::from(500),
-                ledger_entries: vec![
-                    LedgerEntryCommand::Credit {
-                        account_id: Arc::from("equity"),
-                        amount: Decimal::from(500),
-                        units: None,
-                    },
-                    LedgerEntryCommand::Debit {
-                        account_id: Arc::from("bank"),
-                        amount: Decimal::from(500),
-                        units: None,
-                    },
-                ],
-                dimensions: BTreeMap::new(),
-            })
+            .create_journal(
+                "default",
+                &CreateJournalCommand {
+                    date,
+                    description: Arc::from("Test"),
+                    amount: Decimal::from(500),
+                    ledger_entries: vec![
+                        LedgerEntryCommand::Credit {
+                            account_id: Arc::from("equity"),
+                            amount: Decimal::from(500),
+                            units: None,
+                        },
+                        LedgerEntryCommand::Debit {
+                            account_id: Arc::from("bank"),
+                            amount: Decimal::from(500),
+                            units: None,
+                        },
+                    ],
+                    dimensions: BTreeMap::new(),
+                },
+            )
             .unwrap();
         storage.rollback_transaction(tx_id).unwrap();
 
@@ -1174,4 +1286,3 @@ mod tests {
         assert_eq!(bal, Decimal::ZERO, "Balance should be 0 after rollback");
     }
 }
-

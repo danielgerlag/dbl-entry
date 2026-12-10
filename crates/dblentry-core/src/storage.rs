@@ -1,11 +1,15 @@
-use std::{collections::{BTreeMap, HashSet}, ops::Bound, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Bound,
+    sync::Arc,
+};
 
 use rust_decimal::Decimal;
 use time::Date;
 
 use crate::models::{
     write::{CreateJournalCommand, CreateRateCommand, SetRateCommand},
-    AccountExpression, AccountType, DataValue, LotItem, CostMethod,
+    AccountExpression, AccountType, CostMethod, DataValue, LotItem,
 };
 
 use thiserror::Error;
@@ -43,14 +47,42 @@ pub trait StorageBackend: Send + Sync {
     fn entity_exists(&self, entity_id: &str) -> bool;
 
     // All data operations scoped by entity_id
-    fn create_account(&self, entity_id: &str, account: &AccountExpression) -> Result<(), StorageError>;
+    fn create_account(
+        &self,
+        entity_id: &str,
+        account: &AccountExpression,
+    ) -> Result<(), StorageError>;
     fn create_rate(&self, entity_id: &str, rate: &CreateRateCommand) -> Result<(), StorageError>;
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError>;
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError>;
-    fn create_journal(&self, entity_id: &str, command: &CreateJournalCommand) -> Result<(), StorageError>;
-    fn get_balance(&self, entity_id: &str, account_id: &str, date: Date, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Decimal, StorageError>;
-    fn get_statement(&self, entity_id: &str, account_id: &str, from: Bound<Date>, to: Bound<Date>, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<DataValue, StorageError>;
-    fn get_dimension_values(&self, entity_id: &str, account_id: &str, dimension_key: Arc<str>, from: Date, to: Date) -> Result<HashSet<Arc<DataValue>>, StorageError>;
+    fn create_journal(
+        &self,
+        entity_id: &str,
+        command: &CreateJournalCommand,
+    ) -> Result<(), StorageError>;
+    fn get_balance(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Date,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Decimal, StorageError>;
+    fn get_statement(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        from: Bound<Date>,
+        to: Bound<Date>,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<DataValue, StorageError>;
+    fn get_dimension_values(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension_key: Arc<str>,
+        from: Date,
+        to: Date,
+    ) -> Result<HashSet<Arc<DataValue>>, StorageError>;
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)>;
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>>;
 
@@ -59,10 +91,33 @@ pub trait StorageBackend: Send + Sync {
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError>;
 
     // Unit/lot operations — dimension parameter enables filtering by dimension prefix
-    fn get_lots(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Vec<LotItem>, StorageError>;
-    fn get_total_units(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Decimal, StorageError>;
-    fn deplete_lots(&self, entity_id: &str, account_id: &str, units: Decimal, method: &CostMethod, dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>) -> Result<Decimal, StorageError>;
-    fn split_lots(&self, entity_id: &str, account_id: &str, new_per_old: Decimal, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<(), StorageError>;
+    fn get_lots(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Vec<LotItem>, StorageError>;
+    fn get_total_units(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Decimal, StorageError>;
+    fn deplete_lots(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        units: Decimal,
+        method: &CostMethod,
+        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
+    ) -> Result<Decimal, StorageError>;
+    fn split_lots(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        new_per_old: Decimal,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError>;
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>>;
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool;
 }

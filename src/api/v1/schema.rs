@@ -1,11 +1,6 @@
 use std::sync::Arc;
 
-use axum::{
-    extract::Path,
-    http::StatusCode,
-    response::IntoResponse,
-    Extension, Json,
-};
+use axum::{extract::Path, http::StatusCode, response::IntoResponse, Extension, Json};
 use serde::Serialize;
 
 use crate::function_registry::FunctionRegistry;
@@ -48,22 +43,52 @@ pub struct FunctionInfo {
 
 fn get_function_info(name: &str) -> FunctionInfo {
     let (signature, description) = match name {
-        "balance" => ("balance(@account, date, [dimension])", "Get account balance at a date"),
-        "statement" => ("statement(@account, from, to, [dimension])", "Get transaction statement for a period"),
+        "balance" => (
+            "balance(@account, date, [dimension])",
+            "Get account balance at a date",
+        ),
+        "statement" => (
+            "statement(@account, from, to, [dimension])",
+            "Get transaction statement for a period",
+        ),
         "trial_balance" => ("trial_balance(date)", "Get all account balances at a date"),
-        "income_statement" => ("income_statement(from, to)", "Get income and expense totals for a period"),
+        "income_statement" => (
+            "income_statement(from, to)",
+            "Get income and expense totals for a period",
+        ),
         "account_count" => ("account_count()", "Get total number of accounts"),
-        "convert" => ("convert(amount, rate_id, date)", "Convert amount using a rate at a date"),
+        "convert" => (
+            "convert(amount, rate_id, date)",
+            "Convert amount using a rate at a date",
+        ),
         "fx_rate" => ("fx_rate(rate_id, date)", "Get rate value at a date"),
-        "round" => ("round(value, [decimal_places])", "Round to N decimal places (default 2)"),
+        "round" => (
+            "round(value, [decimal_places])",
+            "Round to N decimal places (default 2)",
+        ),
         "abs" => ("abs(value)", "Absolute value"),
         "min" => ("min(a, b)", "Minimum of two values"),
         "max" => ("max(a, b)", "Maximum of two values"),
-        "units" => ("units(@account, date, [dimension])", "Get total units held in account"),
-        "market_value" => ("market_value(@account, date, [dimension])", "Get market value (units × rate)"),
-        "unrealized_gain" => ("unrealized_gain(@account, date, [dimension])", "Get unrealized gain (market value - cost basis)"),
-        "cost_basis" => ("cost_basis(@account, date, [dimension])", "Get weighted average cost per unit"),
-        "lots" => ("lots(@account, date, [dimension])", "Get individual lot positions"),
+        "units" => (
+            "units(@account, date, [dimension])",
+            "Get total units held in account",
+        ),
+        "market_value" => (
+            "market_value(@account, date, [dimension])",
+            "Get market value (units × rate)",
+        ),
+        "unrealized_gain" => (
+            "unrealized_gain(@account, date, [dimension])",
+            "Get unrealized gain (market value - cost basis)",
+        ),
+        "cost_basis" => (
+            "cost_basis(@account, date, [dimension])",
+            "Get weighted average cost per unit",
+        ),
+        "lots" => (
+            "lots(@account, date, [dimension])",
+            "Get individual lot positions",
+        ),
         _ => (name, "Custom function"),
     };
     FunctionInfo {
@@ -73,9 +98,7 @@ fn get_function_info(name: &str) -> FunctionInfo {
     }
 }
 
-pub async fn schema_overview(
-    Extension(schema_state): Extension<SchemaState>,
-) -> impl IntoResponse {
+pub async fn schema_overview(Extension(schema_state): Extension<SchemaState>) -> impl IntoResponse {
     let entities: Vec<String> = schema_state
         .storage
         .list_entities()

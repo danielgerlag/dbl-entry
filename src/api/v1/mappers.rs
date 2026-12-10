@@ -46,36 +46,28 @@ pub fn map_data_value(value: &DataValue) -> DataValueDto {
             key: key.to_string(),
             value: Box::new(map_data_value(val)),
         }),
-        DataValue::List(items) => {
-            DataValueDto::List(items.iter().map(map_data_value).collect())
-        }
-        DataValue::Map(map) => {
-            DataValueDto::Map(
-                map.iter()
-                    .map(|(k, v)| MapEntryDto {
-                        key: k.to_string(),
-                        value: map_data_value(v),
-                    })
-                    .collect(),
-            )
-        }
+        DataValue::List(items) => DataValueDto::List(items.iter().map(map_data_value).collect()),
+        DataValue::Map(map) => DataValueDto::Map(
+            map.iter()
+                .map(|(k, v)| MapEntryDto {
+                    key: k.to_string(),
+                    value: map_data_value(v),
+                })
+                .collect(),
+        ),
         DataValue::Statement(txns) => {
             DataValueDto::Statement(txns.iter().map(map_statement_txn).collect())
         }
         DataValue::TrialBalance(items) => {
             DataValueDto::TrialBalance(items.iter().map(map_trial_balance_item).collect())
         }
-        DataValue::Lots(lots) => {
-            DataValueDto::Lots(lots.iter().map(map_lot_item).collect())
-        }
+        DataValue::Lots(lots) => DataValueDto::Lots(lots.iter().map(map_lot_item).collect()),
     }
 }
 
 fn map_trial_balance_item(item: &TrialBalanceItem) -> TrialBalanceItemDto {
     let (debit, credit) = match item.account_type {
-        AccountType::Asset | AccountType::Expense => {
-            (Some(item.balance.to_string()), None)
-        }
+        AccountType::Asset | AccountType::Expense => (Some(item.balance.to_string()), None),
         AccountType::Liability | AccountType::Equity | AccountType::Income => {
             (None, Some(item.balance.to_string()))
         }
@@ -109,7 +101,9 @@ fn map_lot_item(lot: &LotItem) -> LotItemDto {
         units: lot.units.to_string(),
         cost_per_unit: lot.cost_per_unit.to_string(),
         total_cost: lot.total_cost.to_string(),
-        dimensions: lot.dimensions.iter()
+        dimensions: lot
+            .dimensions
+            .iter()
             .map(|(k, v)| (k.to_string(), format_data_value(v)))
             .collect(),
     }
@@ -150,9 +144,22 @@ pub fn map_evaluation_error(e: &EvaluationError) -> ApiErrorDto {
         },
         EvaluationError::UnknownFunction(name) => {
             let known = vec![
-                "balance", "statement", "trial_balance", "income_statement",
-                "account_count", "convert", "fx_rate", "round", "abs", "min",
-                "max", "units", "market_value", "unrealized_gain", "cost_basis", "lots",
+                "balance",
+                "statement",
+                "trial_balance",
+                "income_statement",
+                "account_count",
+                "convert",
+                "fx_rate",
+                "round",
+                "abs",
+                "min",
+                "max",
+                "units",
+                "market_value",
+                "unrealized_gain",
+                "cost_basis",
+                "lots",
             ];
             let suggestion = find_closest_match(name, &known);
             ApiErrorDto {
@@ -275,7 +282,11 @@ pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     for i in 1..=a_len {
         curr[0] = i;
         for j in 1..=b_len {
-            let cost = if a_bytes[i - 1] == b_bytes[j - 1] { 0 } else { 1 };
+            let cost = if a_bytes[i - 1] == b_bytes[j - 1] {
+                0
+            } else {
+                1
+            };
             curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
@@ -347,13 +358,17 @@ mod tests {
 
     #[test]
     fn test_map_evaluation_error_account_not_found() {
-        let err = map_evaluation_error(&EvaluationError::StorageError(StorageError::AccountNotFound("foo".to_string())));
+        let err = map_evaluation_error(&EvaluationError::StorageError(
+            StorageError::AccountNotFound("foo".to_string()),
+        ));
         assert_eq!(err.code, "ACCOUNT_NOT_FOUND");
     }
 
     #[test]
     fn test_map_evaluation_error_entity_not_found() {
-        let err = map_evaluation_error(&EvaluationError::StorageError(StorageError::EntityNotFound("bar".to_string())));
+        let err = map_evaluation_error(&EvaluationError::StorageError(
+            StorageError::EntityNotFound("bar".to_string()),
+        ));
         assert_eq!(err.code, "ENTITY_NOT_FOUND");
     }
 
@@ -365,7 +380,9 @@ mod tests {
 
     #[test]
     fn test_map_evaluation_error_invalid_argument_count() {
-        let err = map_evaluation_error(&EvaluationError::InvalidArgumentCount("expected 2, got 3".to_string()));
+        let err = map_evaluation_error(&EvaluationError::InvalidArgumentCount(
+            "expected 2, got 3".to_string(),
+        ));
         assert_eq!(err.code, "INVALID_ARGUMENT_COUNT");
     }
 
@@ -377,7 +394,9 @@ mod tests {
 
     #[test]
     fn test_map_evaluation_error_general() {
-        let err = map_evaluation_error(&EvaluationError::General("something went wrong".to_string()));
+        let err = map_evaluation_error(&EvaluationError::General(
+            "something went wrong".to_string(),
+        ));
         assert_eq!(err.code, "GENERAL_ERROR");
         assert!(err.message.contains("something went wrong"));
     }
