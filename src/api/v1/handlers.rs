@@ -19,7 +19,9 @@ use crate::{
 
 use super::mappers;
 
-use super::types::{BatchFqlRequest, BatchFqlResponse, BatchResultEntry, FqlMetadataDto, ResultEntryDto};
+use super::types::{
+    BatchFqlRequest, BatchFqlResponse, BatchResultEntry, FqlMetadataDto, ResultEntryDto,
+};
 
 /// Lease duration for an in-flight idempotency key claim (30 seconds).
 const IDEMPOTENCY_LEASE_MS: u64 = 30_000;
@@ -153,9 +155,9 @@ pub async fn fql_handler_v1(
             // Finalize key for BOTH JSON and non-JSON paths so keys are never stranded.
             if let Some((ref key, token)) = claimed {
                 let body = serde_json::to_string(&json_value).unwrap_or_default();
-                if let Err(StorageError::StaleFencingToken(_)) =
-                    exec.storage()
-                        .complete_idempotency_key(key, token, &body, 400, current_time_ms())
+                if let Err(StorageError::StaleFencingToken(_)) = exec
+                    .storage()
+                    .complete_idempotency_key(key, token, &body, 400, current_time_ms())
                 {
                     return (
                         StatusCode::CONFLICT,
@@ -198,10 +200,11 @@ pub async fn fql_handler_v1(
                 (results, val)
             })
         } else {
-            exec.execute_script(&mut context, &statements).map(|results| {
-                let val = build_success_json(&results, json_mode);
-                (results, val)
-            })
+            exec.execute_script(&mut context, &statements)
+                .map(|results| {
+                    let val = build_success_json(&results, json_mode);
+                    (results, val)
+                })
         };
 
     match exec_outcome {
@@ -226,16 +229,14 @@ pub async fn fql_handler_v1(
             }
             response
         }
-        Err(EvaluationError::StorageError(StorageError::StaleFencingToken(_))) => {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": "Idempotency lease expired and was reclaimed by another request"
-                })),
-            )
-                .into_response()
-        }
+        Err(EvaluationError::StorageError(StorageError::StaleFencingToken(_))) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "Idempotency lease expired and was reclaimed by another request"
+            })),
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!("FQL execution error: {}", e);
             counter!("fql_errors_total", 1, "type" => "execution");
@@ -260,12 +261,17 @@ pub async fn fql_handler_v1(
 
             if let Some((ref key, token)) = claimed {
                 let body = serde_json::to_string(&json_value).unwrap_or_default();
-                let _ = exec
-                    .storage()
-                    .complete_idempotency_key(key, token, &body, 500, current_time_ms());
+                let _ = exec.storage().complete_idempotency_key(
+                    key,
+                    token,
+                    &body,
+                    500,
+                    current_time_ms(),
+                );
             }
 
-            let mut response = (StatusCode::INTERNAL_SERVER_ERROR, Json(json_value)).into_response();
+            let mut response =
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json_value)).into_response();
             if let Some(ref key) = idempotency_key {
                 set_idempotency_header(&mut response, key);
             }
@@ -282,12 +288,18 @@ pub async fn batch_fql_handler(
     let start = std::time::Instant::now();
 
     if req.statements.len() > 100 {
-        return (StatusCode::BAD_REQUEST, Json(BatchFqlResponse {
-            success: false,
-            results: vec![],
-            error: Some("Batch size exceeds maximum of 100 statements".to_string()),
-            metadata: FqlMetadataDto { statements_executed: 0, journals_created: 0 },
-        }));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(BatchFqlResponse {
+                success: false,
+                results: vec![],
+                error: Some("Batch size exceeds maximum of 100 statements".to_string()),
+                metadata: FqlMetadataDto {
+                    statements_executed: 0,
+                    journals_created: 0,
+                },
+            }),
+        );
     }
 
     let eff_date = time::OffsetDateTime::now_utc().date();
@@ -304,17 +316,23 @@ pub async fn batch_fql_handler(
             match lexer::parse(&entry.fql) {
                 Ok(stmts) => parsed_batches.push((entry.id.clone(), stmts)),
                 Err(e) => {
-                    return (StatusCode::BAD_REQUEST, Json(BatchFqlResponse {
-                        success: false,
-                        results: vec![BatchResultEntry {
-                            id: entry.id.clone(),
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(BatchFqlResponse {
                             success: false,
-                            data: vec![],
-                            error: Some(format!("Parse error: {}", e)),
-                        }],
-                        error: Some(format!("Parse error in statement '{}': {}", entry.id, e)),
-                        metadata: FqlMetadataDto { statements_executed: 0, journals_created: 0 },
-                    }));
+                            results: vec![BatchResultEntry {
+                                id: entry.id.clone(),
+                                success: false,
+                                data: vec![],
+                                error: Some(format!("Parse error: {}", e)),
+                            }],
+                            error: Some(format!("Parse error in statement '{}': {}", entry.id, e)),
+                            metadata: FqlMetadataDto {
+                                statements_executed: 0,
+                                journals_created: 0,
+                            },
+                        }),
+                    );
                 }
             }
         }
@@ -329,12 +347,21 @@ pub async fn batch_fql_handler(
         }
 
         if all_stmts.len() > 1000 {
-            return (StatusCode::BAD_REQUEST, Json(BatchFqlResponse {
-                success: false,
-                results: vec![],
-                error: Some(format!("Total statement count ({}) exceeds maximum of 1000", all_stmts.len())),
-                metadata: FqlMetadataDto { statements_executed: 0, journals_created: 0 },
-            }));
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(BatchFqlResponse {
+                    success: false,
+                    results: vec![],
+                    error: Some(format!(
+                        "Total statement count ({}) exceeds maximum of 1000",
+                        all_stmts.len()
+                    )),
+                    metadata: FqlMetadataDto {
+                        statements_executed: 0,
+                        journals_created: 0,
+                    },
+                }),
+            );
         }
 
         match exec.execute_script(&mut context, &all_stmts) {
@@ -370,12 +397,18 @@ pub async fn batch_fql_handler(
                 let duration = start.elapsed();
                 histogram!("fql_request_duration_seconds", duration.as_secs_f64());
                 counter!("fql_errors_total", 1, "type" => "execution");
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(BatchFqlResponse {
-                    success: false,
-                    results: vec![],
-                    error: Some(format!("{}", e)),
-                    metadata: FqlMetadataDto { statements_executed: 0, journals_created: 0 },
-                }));
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(BatchFqlResponse {
+                        success: false,
+                        results: vec![],
+                        error: Some(format!("{}", e)),
+                        metadata: FqlMetadataDto {
+                            statements_executed: 0,
+                            journals_created: 0,
+                        },
+                    }),
+                );
             }
         }
     } else {
@@ -383,7 +416,8 @@ pub async fn batch_fql_handler(
         for entry in &req.statements {
             match lexer::parse(&entry.fql) {
                 Ok(stmts) => {
-                    let mut entry_context = ExecutionContext::new(eff_date, context.variables.clone());
+                    let mut entry_context =
+                        ExecutionContext::new(eff_date, context.variables.clone());
                     match exec.execute_script(&mut entry_context, &stmts) {
                         Ok(script_results) => {
                             let mut entry_data = Vec::new();
@@ -436,13 +470,16 @@ pub async fn batch_fql_handler(
     counter!("fql_statements_total", total_statements as u64);
     counter!("fql_journals_created_total", total_journals as u64);
 
-    (StatusCode::OK, Json(BatchFqlResponse {
-        success: all_success,
-        results,
-        error: None,
-        metadata: FqlMetadataDto {
-            statements_executed: total_statements,
-            journals_created: total_journals,
-        },
-    }))
+    (
+        StatusCode::OK,
+        Json(BatchFqlResponse {
+            success: all_success,
+            results,
+            error: None,
+            metadata: FqlMetadataDto {
+                statements_executed: total_statements,
+                journals_created: total_journals,
+            },
+        }),
+    )
 }

@@ -1,8 +1,8 @@
 use axum::{
-    http::{Request, StatusCode, header},
+    http::{header, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
-    Json, Extension,
+    Extension, Json,
 };
 use serde::Serialize;
 use subtle::ConstantTimeEq;
@@ -35,7 +35,8 @@ pub async fn auth_middleware<B>(
         return next.run(req).await;
     }
 
-    let api_key = req.headers()
+    let api_key = req
+        .headers()
         .get("X-API-Key")
         .or_else(|| req.headers().get(header::AUTHORIZATION))
         .and_then(|v| v.to_str().ok())
@@ -43,9 +44,11 @@ pub async fn auth_middleware<B>(
 
     match api_key {
         Some(key) => {
-            match config.api_keys.iter().find(|entry| {
-                    entry.key.as_bytes().ct_eq(key.as_bytes()).into()
-                }) {
+            match config
+                .api_keys
+                .iter()
+                .find(|entry| entry.key.as_bytes().ct_eq(key.as_bytes()).into())
+            {
                 Some(entry) => {
                     tracing::debug!(caller = %entry.name, role = %entry.role, "Authenticated request");
                     req.extensions_mut().insert(CallerIdentity {
@@ -56,18 +59,25 @@ pub async fn auth_middleware<B>(
                 }
                 None => {
                     tracing::warn!("Invalid API key presented");
-                    (StatusCode::UNAUTHORIZED, Json(AuthError {
-                        success: false,
-                        error: "Invalid API key".to_string(),
-                    })).into_response()
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(AuthError {
+                            success: false,
+                            error: "Invalid API key".to_string(),
+                        }),
+                    )
+                        .into_response()
                 }
             }
         }
-        None => {
-            (StatusCode::UNAUTHORIZED, Json(AuthError {
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(AuthError {
                 success: false,
-                error: "Missing API key. Provide X-API-Key header or Authorization: Bearer <key>".to_string(),
-            })).into_response()
-        }
+                error: "Missing API key. Provide X-API-Key header or Authorization: Bearer <key>"
+                    .to_string(),
+            }),
+        )
+            .into_response(),
     }
 }

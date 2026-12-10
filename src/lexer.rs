@@ -2,9 +2,8 @@
 
 use super::ast::*;
 use peg::{error::ParseError, str::LineCol};
-use time::{Date, Month};
 use std::collections::BTreeMap;
-
+use time::{Date, Month};
 
 peg::parser! {
     grammar fql() for str {
@@ -39,7 +38,7 @@ peg::parser! {
         rule kw_to()        = ("TO" / "to")
         rule kw_by()        = ("BY" / "by")
         rule kw_into()      = ("INTO" / "into")
-        
+
         rule kw_delete()    = ("DELETE" / "delete")
         rule kw_where()     = ("WHERE" / "where")
         rule kw_return()    = ("RETURN" / "return")
@@ -123,8 +122,8 @@ peg::parser! {
             / c:$([^ '\'' | '\n' | '\r']) { c.chars().next().unwrap() }
 
         rule date() -> Date
-            = year:$(num()*<4,4>) "-" month:$(num()*<2,2>) "-" day:$(num()*<2,2>) {? 
-                
+            = year:$(num()*<4,4>) "-" month:$(num()*<2,2>) "-" day:$(num()*<2,2>) {?
+
                 let year = year.parse::<i32>().or(Err("invalid year")).unwrap();
                 let month = month.parse::<u8>().or(Err("invalid month"))?;
                 let day = day.parse::<u8>().or(Err("invalid day"))?;
@@ -132,9 +131,9 @@ peg::parser! {
                 if month > 12 || day > 31 {
                     return Err("invalid date");
                 }
-                let month = Month::try_from(month).or(Err("invalid month"))?; 
+                let month = Month::try_from(month).or(Err("invalid month"))?;
                 let result = Date::from_calendar_date(year, month, day).or(Err("invalid date"))?;
-                
+
                 Ok(result)
             }
 
@@ -145,9 +144,9 @@ peg::parser! {
             / i:integer() { Literal::Integer(i) }
             / b:boolean() { Literal::Boolean(b) }
             / t:text() { Literal::Text(t) }
-            / a:account_id() { Literal::Account(a) }            
-            / pr:real() "%" { Literal::Percentage(pr) }            
-            / pi:$("-"? num()+) "%" { Literal::Percentage(Arc::from(pi)) }            
+            / a:account_id() { Literal::Account(a) }
+            / pr:real() "%" { Literal::Percentage(pr) }
+            / pi:$("-"? num()+) "%" { Literal::Percentage(Arc::from(pi)) }
             / kw_null() { Literal::Null }
 
 
@@ -162,17 +161,17 @@ peg::parser! {
 
         rule ledger_operations() -> Vec<LedgerOperation>
             = ledger_operations:(ledger_operation() ** (__* "," __*)) { ledger_operations }
-            
+
         rule projection_expression() -> Expression
             = z:expression() _* kw_as() _* a:ident() { UnaryExpression::alias(z, a) }
             / expression()
 
         rule when_expression() -> (Expression, Expression)
             = kw_when() __+ when:expression() __+ kw_then() __+ then:expression() __+ { (when, then) }
-        
+
         rule else_expression() -> Expression
             = kw_else() __+ else_:expression() __+ { else_ }
-        
+
             #[cache_left_rec]
         pub rule expression() -> Expression
             = precedence!{
@@ -208,9 +207,9 @@ peg::parser! {
                 p:property() { UnaryExpression::property(p.0, p.1) }
                 pos: position!() func:ident() _* "(" __* params:expression() ** (_* "," _*) __* ")" { FunctionExpression::function(func, params, pos ) }
                 dim:dimension() { UnaryExpression::dimension(dim.0, dim.1) }
-                i:ident() { UnaryExpression::ident(i) }                
+                i:ident() { UnaryExpression::ident(i) }
                 --
-                
+
                 "(" __* c:expression() __* ")" { c }
                 "[" __* c:expression() ** (_* "," _*) __* "]" { ListExpression::list(c) }
             }
@@ -226,7 +225,7 @@ peg::parser! {
 
         rule dimensions() -> BTreeMap<Arc<str>, Expression>
             = x:dimension() ** (__* "," __*) { x.into_iter().collect() }
-        
+
         rule dimension() -> (Arc<str>, Expression)
             = x:(name:ident() __* "=" __* value:expression() __* { (name, value) })
 
@@ -237,7 +236,7 @@ peg::parser! {
                     description,
                     operations: ops,
                     dimensions: dims.unwrap_or_default(),
-                } 
+                }
             }
 
         rule into_journal() -> IntoJournalExpression
@@ -245,7 +244,7 @@ peg::parser! {
                     date,
                     description,
                     operations: ops,
-                } 
+                }
             }
 
         rule account_type() -> AccountType
@@ -254,24 +253,24 @@ peg::parser! {
             / kw_income() { AccountType::Income }
             / kw_expense() { AccountType::Expense }
             / kw_equity() { AccountType::Equity }
-        
+
         rule account() -> AccountExpression
-            = kw_account() __* id:account_id() __+ account_type:account_type() rate_id:(__+ u:units_clause() { u })? { 
-                AccountExpression { 
-                    id, 
+            = kw_account() __* id:account_id() __+ account_type:account_type() rate_id:(__+ u:units_clause() { u })? {
+                AccountExpression {
+                    id,
                     account_type,
                     unit_rate_id: rate_id,
-                } 
+                }
             }
 
         rule units_clause() -> Arc<str>
             = kw_units() __+ rate_id:text() { rate_id }
 
         rule rate() -> CreateRateExpression
-            = kw_rate() __* id:ident() { 
-                CreateRateExpression { 
+            = kw_rate() __* id:ident() {
+                CreateRateExpression {
                     id,
-                } 
+                }
             }
 
         rule compound() -> Compounding
@@ -280,7 +279,7 @@ peg::parser! {
 
 
         rule accrue_command() -> AccrueCommand
-            = kw_accrue() __+ account_id:account_id() __+ kw_from() __+ start_date:expression() __+ kw_to() __+ end_date:expression() __+ kw_with() __+ kw_rate() __+ rate_id:ident() __* compounding:compound()? __* kw_by() __+ by_dimension:ident() __+ into_journal:into_journal() { 
+            = kw_accrue() __+ account_id:account_id() __+ kw_from() __+ start_date:expression() __+ kw_to() __+ end_date:expression() __+ kw_with() __+ kw_rate() __+ rate_id:ident() __* compounding:compound()? __* kw_by() __+ by_dimension:ident() __+ into_journal:into_journal() {
                 AccrueCommand {
                     account_id,
                     rate_id,
@@ -289,7 +288,7 @@ peg::parser! {
                     end_date,
                     by_dimension,
                     into_journal,
-                } 
+                }
             }
 
         rule period() -> Period
@@ -310,12 +309,12 @@ peg::parser! {
                     description,
                 }
             }
-            
+
 
         rule set_command() -> SetCommand
-            = kw_set() __+ kw_rate() __+ id:ident() __+ rate:expression() __+ date:expression() { SetCommand::Rate(SetRateExpression { 
-                id, 
-                date, 
+            = kw_set() __+ kw_rate() __+ id:ident() __+ rate:expression() __+ date:expression() { SetCommand::Rate(SetRateExpression {
+                id,
+                date,
                 rate
             })}
 
@@ -354,7 +353,7 @@ peg::parser! {
             / kw_create() __* journal:journal()  { CreateCommand::Journal(journal) }
             / kw_create() __* account:account()  { CreateCommand::Account(account) }
             / kw_create() __* rate:rate()  { CreateCommand::Rate(rate) }
-        
+
         pub rule statement() -> Statement
             = c:create_command() { Statement::Create(c) }
             / kw_use() __+ kw_entity() __+ name:text() { Statement::UseEntity(name) }
@@ -377,4 +376,3 @@ peg::parser! {
 pub fn parse(input: &str) -> Result<Vec<Statement>, ParseError<LineCol>> {
     fql::statements(input)
 }
-

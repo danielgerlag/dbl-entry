@@ -1,7 +1,7 @@
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
-use serde_json::Value;
 
 /// Sentinel value used to mark an in-flight request (TOCTOU prevention).
 const PENDING_STATUS: u16 = 0;

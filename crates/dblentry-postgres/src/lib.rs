@@ -14,9 +14,9 @@ use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
 use dblentry_core::{
-    AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand,
-    DataValue, FencingToken, IdempotencyClaim, LedgerEntryCommand, LotItem, SetRateCommand,
-    StatementTxn, StorageBackend, StorageError, TransactionId, TxGate,
+    AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
+    FencingToken, IdempotencyClaim, LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn,
+    StorageBackend, StorageError, TransactionId, TxGate,
 };
 
 pub struct PostgresStorage {
@@ -27,8 +27,9 @@ pub struct PostgresStorage {
 
 impl PostgresStorage {
     pub fn new(connection_string: &str) -> Result<Self, StorageError> {
-        let client = Client::connect(connection_string, NoTls)
-            .map_err(|e| StorageError::DatabaseError(format!("PostgreSQL connection failed: {}", e)))?;
+        let client = Client::connect(connection_string, NoTls).map_err(|e| {
+            StorageError::DatabaseError(format!("PostgreSQL connection failed: {}", e))
+        })?;
 
         let storage = Self {
             tx_gate: TxGate::new(),
@@ -301,7 +302,11 @@ impl StorageBackend for PostgresStorage {
         }
     }
 
-    fn create_account(&self, entity_id: &str, account: &AccountExpression) -> Result<(), StorageError> {
+    fn create_account(
+        &self,
+        entity_id: &str,
+        account: &AccountExpression,
+    ) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
         let mut client_guard = self.lock_client()?;
         let client = client_guard.as_mut().unwrap();
@@ -362,7 +367,11 @@ impl StorageBackend for PostgresStorage {
         }
     }
 
-    fn create_journal(&self, entity_id: &str, command: &CreateJournalCommand) -> Result<(), StorageError> {
+    fn create_journal(
+        &self,
+        entity_id: &str,
+        command: &CreateJournalCommand,
+    ) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
         let mut client_guard = self.lock_client()?;
         let client = client_guard.as_mut().unwrap();
@@ -403,14 +412,10 @@ impl StorageBackend for PostgresStorage {
         for entry in &command.ledger_entries {
             let (account_id, raw_amount) = match entry {
                 LedgerEntryCommand::Debit {
-                    account_id,
-                    amount,
-                    ..
+                    account_id, amount, ..
                 } => (account_id, *amount),
                 LedgerEntryCommand::Credit {
-                    account_id,
-                    amount,
-                    ..
+                    account_id, amount, ..
                 } => (account_id, -*amount),
             };
 
@@ -434,7 +439,13 @@ impl StorageBackend for PostgresStorage {
                 .query_one(
                     "INSERT INTO ledger_entries (journal_id, account_id, date, amount, entity_id)
                      VALUES ($1, $2, $3, $4, $5) RETURNING id",
-                    &[&jid, &account_id.as_ref(), &date_str, &amount_str, &entity_id],
+                    &[
+                        &jid,
+                        &account_id.as_ref(),
+                        &date_str,
+                        &amount_str,
+                        &entity_id,
+                    ],
                 )
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
@@ -452,7 +463,12 @@ impl StorageBackend for PostgresStorage {
             }
 
             // Handle lot creation for debits with units
-            if let LedgerEntryCommand::Debit { account_id, amount, units: Some(unit_count) } = entry {
+            if let LedgerEntryCommand::Debit {
+                account_id,
+                amount,
+                units: Some(unit_count),
+            } = entry
+            {
                 let unit_rate_row = client
                     .query_opt(
                         "SELECT unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
@@ -493,7 +509,12 @@ impl StorageBackend for PostgresStorage {
             }
 
             // Handle lot depletion for credits with units (FIFO)
-            if let LedgerEntryCommand::Credit { account_id, units: Some(unit_count), .. } = entry {
+            if let LedgerEntryCommand::Credit {
+                account_id,
+                units: Some(unit_count),
+                ..
+            } = entry
+            {
                 let unit_rate_row = client
                     .query_opt(
                         "SELECT unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
@@ -520,8 +541,9 @@ impl StorageBackend for PostgresStorage {
                         }
                         let lot_id: i64 = lot_row.get(0);
                         let units_str: String = lot_row.get(1);
-                        let lot_units = Decimal::from_str(&units_str)
-                            .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
+                        let lot_units = Decimal::from_str(&units_str).map_err(|e| {
+                            StorageError::DatabaseError(format!("Invalid decimal: {}", e))
+                        })?;
                         if lot_units <= remaining {
                             remaining -= lot_units;
                             client
@@ -679,8 +701,7 @@ impl StorageBackend for PostgresStorage {
                 row.get(0)
             }
         };
-        let mut opening_balance =
-            Decimal::from_str(&opening_str).unwrap_or(Decimal::ZERO);
+        let mut opening_balance = Decimal::from_str(&opening_str).unwrap_or(Decimal::ZERO);
 
         // Fetch entries in range
         let query = match dimension {
@@ -712,7 +733,15 @@ impl StorageBackend for PostgresStorage {
                 client
                     .query(
                         &query,
-                        &[&entity_id, &account_id, &from_str, &to_str, &dim_key.as_ref(), &dim_val_str, &escaped_dim_val_str],
+                        &[
+                            &entity_id,
+                            &account_id,
+                            &from_str,
+                            &to_str,
+                            &dim_key.as_ref(),
+                            &dim_val_str,
+                            &escaped_dim_val_str,
+                        ],
                     )
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?
             }
@@ -730,9 +759,7 @@ impl StorageBackend for PostgresStorage {
 
             let amount = Decimal::from_str(&amt_str).unwrap_or(Decimal::ZERO);
             opening_balance += amount;
-            let journal_id = Uuid::parse_str(&jid_str)
-                .map(|u| u.as_u128())
-                .unwrap_or(0);
+            let journal_id = Uuid::parse_str(&jid_str).map(|u| u.as_u128()).unwrap_or(0);
             result.push(StatementTxn {
                 journal_id,
                 date: str_to_date(&date_str_row),
@@ -789,7 +816,10 @@ impl StorageBackend for PostgresStorage {
             return Vec::new();
         };
         let rows = client
-            .query("SELECT id, account_type FROM accounts WHERE entity_id = $1 ORDER BY id", &[&entity_id])
+            .query(
+                "SELECT id, account_type FROM accounts WHERE entity_id = $1 ORDER BY id",
+                &[&entity_id],
+            )
             .unwrap_or_default();
 
         rows.iter()
@@ -808,7 +838,10 @@ impl StorageBackend for PostgresStorage {
             return Vec::new();
         };
         let rows = client
-            .query("SELECT DISTINCT id FROM rates WHERE entity_id = $1 ORDER BY id", &[&entity_id])
+            .query(
+                "SELECT DISTINCT id FROM rates WHERE entity_id = $1 ORDER BY id",
+                &[&entity_id],
+            )
             .unwrap_or_default();
 
         rows.iter()
@@ -1027,7 +1060,12 @@ impl StorageBackend for PostgresStorage {
         Ok(removed as usize)
     }
 
-    fn get_lots(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Vec<LotItem>, StorageError> {
+    fn get_lots(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Vec<LotItem>, StorageError> {
         let _guard = self.tx_gate.operation_guard();
         let mut client_guard = self.lock_client()?;
         let client = client_guard.as_mut().unwrap();
@@ -1086,7 +1124,10 @@ impl StorageBackend for PostgresStorage {
             for dim_row in &dim_rows {
                 let k: String = dim_row.get(0);
                 let v: String = dim_row.get(1);
-                dims.insert(Arc::from(k.as_str()), Arc::new(DataValue::String(Arc::from(v.as_str()))));
+                dims.insert(
+                    Arc::from(k.as_str()),
+                    Arc::new(DataValue::String(Arc::from(v.as_str()))),
+                );
             }
 
             result.push(LotItem {
@@ -1101,7 +1142,12 @@ impl StorageBackend for PostgresStorage {
         Ok(result)
     }
 
-    fn get_total_units(&self, entity_id: &str, account_id: &str, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<Decimal, StorageError> {
+    fn get_total_units(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Decimal, StorageError> {
         let _guard = self.tx_gate.operation_guard();
         let mut client_guard = self.lock_client()?;
         let client = client_guard.as_mut().unwrap();
@@ -1140,7 +1186,14 @@ impl StorageBackend for PostgresStorage {
             .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))
     }
 
-    fn deplete_lots(&self, entity_id: &str, account_id: &str, units: Decimal, method: &CostMethod, dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>) -> Result<Decimal, StorageError> {
+    fn deplete_lots(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        units: Decimal,
+        method: &CostMethod,
+        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
+    ) -> Result<Decimal, StorageError> {
         let _guard = self.tx_gate.operation_guard();
         let mut client_guard = self.lock_client()?;
         let client = client_guard.as_mut().unwrap();
@@ -1193,8 +1246,10 @@ impl StorageBackend for PostgresStorage {
                 param_values.push(val.clone());
                 param_values.push(escape_like(&val));
             }
-            let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
-                param_values.iter().map(|s| s as &(dyn postgres::types::ToSql + Sync)).collect();
+            let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> = param_values
+                .iter()
+                .map(|s| s as &(dyn postgres::types::ToSql + Sync))
+                .collect();
 
             let rows = client
                 .query(&query, &param_refs)
@@ -1295,7 +1350,13 @@ impl StorageBackend for PostgresStorage {
         }
     }
 
-    fn split_lots(&self, entity_id: &str, account_id: &str, new_per_old: Decimal, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Result<(), StorageError> {
+    fn split_lots(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        new_per_old: Decimal,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError> {
         let _guard = self.tx_gate.operation_guard();
         let mut client_guard = self.lock_client()?;
         let client = client_guard.as_mut().unwrap();
@@ -1369,4 +1430,3 @@ impl StorageBackend for PostgresStorage {
         }
     }
 }
-

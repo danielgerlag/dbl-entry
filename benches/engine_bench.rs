@@ -117,20 +117,17 @@ fn bench_journal_creation(c: &mut Criterion) {
     let (_storage, exec) = setup();
 
     // Setup accounts first
-    let setup_stmts = lexer::parse(
-        "CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY",
-    )
-    .unwrap();
+    let setup_stmts =
+        lexer::parse("CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY").unwrap();
     let eff = time::Date::from_calendar_date(2023, time::Month::January, 1).unwrap();
     let mut ctx = ExecutionContext::new(eff, QueryVariables::new());
     for s in &setup_stmts {
         exec.execute(&mut ctx, s).unwrap();
     }
 
-    let stmts = lexer::parse(
-        "CREATE JOURNAL 2023-01-01, 1000, 'Bench' CREDIT @equity, DEBIT @bank",
-    )
-    .unwrap();
+    let stmts =
+        lexer::parse("CREATE JOURNAL 2023-01-01, 1000, 'Bench' CREDIT @equity, DEBIT @bank")
+            .unwrap();
 
     c.bench_function("journal_creation", |b| {
         b.iter(|| {

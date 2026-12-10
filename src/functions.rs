@@ -1,8 +1,14 @@
-use std::{sync::Arc, ops::Bound};
+use std::{ops::Bound, sync::Arc};
 
 use rust_decimal::Decimal;
 
-use crate::{ast::AccountType, function_registry::ScalarFunction, models::{DataValue, TrialBalanceItem}, evaluator::{ExpressionEvaluationContext, EvaluationError}, storage::StorageBackend};
+use crate::{
+    ast::AccountType,
+    evaluator::{EvaluationError, ExpressionEvaluationContext},
+    function_registry::ScalarFunction,
+    models::{DataValue, TrialBalanceItem},
+    storage::StorageBackend,
+};
 
 /// Extract an optional dimension argument from function args at the given index.
 fn extract_dimension_arg(args: &[DataValue], index: usize) -> Option<(Arc<str>, Arc<DataValue>)> {
@@ -12,23 +18,22 @@ fn extract_dimension_arg(args: &[DataValue], index: usize) -> Option<(Arc<str>, 
     }
 }
 
-
-
 pub struct Balance {
     storage: Arc<dyn StorageBackend>,
 }
 
 impl Balance {
     pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
-        Self {
-            storage,
-        }
+        Self { storage }
     }
 }
 
-
 impl ScalarFunction for Balance {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -36,7 +41,11 @@ impl ScalarFunction for Balance {
 
         let effective_date = match args.get(1) {
             Some(DataValue::Date(date)) => date,
-            _ => return Err(EvaluationError::InvalidArgument("effective_date".to_string())),
+            _ => {
+                return Err(EvaluationError::InvalidArgument(
+                    "effective_date".to_string(),
+                ))
+            }
         };
 
         let dimension = match args.get(2) {
@@ -45,12 +54,16 @@ impl ScalarFunction for Balance {
             _ => return Err(EvaluationError::InvalidArgument("dimension".to_string())),
         };
 
-        let result = self.storage.get_balance(context.get_entity_id(), account_id, *effective_date, dimension)?;
+        let result = self.storage.get_balance(
+            context.get_entity_id(),
+            account_id,
+            *effective_date,
+            dimension,
+        )?;
 
         Ok(DataValue::Money(result))
     }
 }
-
 
 pub struct Statement {
     storage: Arc<dyn StorageBackend>,
@@ -58,15 +71,16 @@ pub struct Statement {
 
 impl Statement {
     pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
-        Self {
-            storage,
-        }
+        Self { storage }
     }
 }
 
-
 impl ScalarFunction for Statement {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -88,7 +102,13 @@ impl ScalarFunction for Statement {
             _ => return Err(EvaluationError::InvalidArgument("dimension".to_string())),
         };
 
-        let result = self.storage.get_statement(context.get_entity_id(), account_id, Bound::Included(*from), Bound::Included(*to), dimension)?;
+        let result = self.storage.get_statement(
+            context.get_entity_id(),
+            account_id,
+            Bound::Included(*from),
+            Bound::Included(*to),
+            dimension,
+        )?;
 
         Ok(result)
     }
@@ -100,14 +120,16 @@ pub struct TrialBalance {
 
 impl TrialBalance {
     pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
-        Self {
-            storage,
-        }
+        Self { storage }
     }
 }
 
 impl ScalarFunction for TrialBalance {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let effective_date = match args.first() {
             Some(DataValue::Date(dt)) => dt,
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
@@ -116,7 +138,12 @@ impl ScalarFunction for TrialBalance {
         let accounts = self.storage.list_accounts(context.get_entity_id());
         let mut result = Vec::new();
         for (account_id, account_type) in accounts {
-            let balance = self.storage.get_balance(context.get_entity_id(), &account_id, *effective_date, None)?;
+            let balance = self.storage.get_balance(
+                context.get_entity_id(),
+                &account_id,
+                *effective_date,
+                None,
+            )?;
             result.push(TrialBalanceItem {
                 account_id,
                 account_type,
@@ -141,7 +168,11 @@ impl IncomeStatement {
 }
 
 impl ScalarFunction for IncomeStatement {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let from = match args.first() {
             Some(DataValue::Date(dt)) => *dt,
             _ => return Err(EvaluationError::InvalidArgument("from_date".to_string())),
@@ -160,8 +191,15 @@ impl ScalarFunction for IncomeStatement {
         for (account_id, account_type) in &accounts {
             match account_type {
                 AccountType::Income | AccountType::Expense => {
-                    let bal_from = self.storage.get_balance(context.get_entity_id(), account_id, from, None)?;
-                    let bal_to = self.storage.get_balance(context.get_entity_id(), account_id, to, None)?;
+                    let bal_from = self.storage.get_balance(
+                        context.get_entity_id(),
+                        account_id,
+                        from,
+                        None,
+                    )?;
+                    let bal_to =
+                        self.storage
+                            .get_balance(context.get_entity_id(), account_id, to, None)?;
                     let change = bal_to - bal_from;
                     if change != Decimal::ZERO {
                         items.push(TrialBalanceItem {
@@ -203,7 +241,11 @@ impl AccountCount {
 }
 
 impl ScalarFunction for AccountCount {
-    fn call(&self, context: &ExpressionEvaluationContext, _args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        _args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let count = self.storage.list_accounts(context.get_entity_id()).len();
         Ok(DataValue::Int(count as i64))
     }
@@ -222,7 +264,11 @@ impl Convert {
 }
 
 impl ScalarFunction for Convert {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let amount = match args.first() {
             Some(DataValue::Money(m)) => *m,
             Some(DataValue::Int(i)) => Decimal::from(*i),
@@ -240,7 +286,9 @@ impl ScalarFunction for Convert {
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
-        let rate = self.storage.get_rate(context.get_entity_id(), &rate_id, date)?;
+        let rate = self
+            .storage
+            .get_rate(context.get_entity_id(), &rate_id, date)?;
         Ok(DataValue::Money(amount * rate))
     }
 }
@@ -257,7 +305,11 @@ impl FxRate {
 }
 
 impl ScalarFunction for FxRate {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let rate_id = match args.first() {
             Some(DataValue::String(s)) => s.clone(),
             Some(DataValue::AccountId(s)) => s.clone(),
@@ -269,7 +321,9 @@ impl ScalarFunction for FxRate {
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
-        let rate = self.storage.get_rate(context.get_entity_id(), &rate_id, date)?;
+        let rate = self
+            .storage
+            .get_rate(context.get_entity_id(), &rate_id, date)?;
         Ok(DataValue::Money(rate))
     }
 }
@@ -278,7 +332,11 @@ impl ScalarFunction for FxRate {
 pub struct Round;
 
 impl ScalarFunction for Round {
-    fn call(&self, _context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        _context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let value = match args.first() {
             Some(DataValue::Money(m)) => *m,
             Some(DataValue::Int(i)) => Decimal::from(*i),
@@ -288,7 +346,11 @@ impl ScalarFunction for Round {
         let places = match args.get(1) {
             Some(DataValue::Int(n)) => *n as u32,
             None => 2, // default to 2 decimal places
-            _ => return Err(EvaluationError::InvalidArgument("decimal_places".to_string())),
+            _ => {
+                return Err(EvaluationError::InvalidArgument(
+                    "decimal_places".to_string(),
+                ))
+            }
         };
 
         Ok(DataValue::Money(value.round_dp(places)))
@@ -299,7 +361,11 @@ impl ScalarFunction for Round {
 pub struct Abs;
 
 impl ScalarFunction for Abs {
-    fn call(&self, _context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        _context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         match args.first() {
             Some(DataValue::Money(m)) => Ok(DataValue::Money(m.abs())),
             Some(DataValue::Int(i)) => Ok(DataValue::Int(i.abs())),
@@ -312,7 +378,11 @@ impl ScalarFunction for Abs {
 pub struct Min;
 
 impl ScalarFunction for Min {
-    fn call(&self, _context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        _context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let a = match args.first() {
             Some(DataValue::Money(m)) => *m,
             Some(DataValue::Int(i)) => Decimal::from(*i),
@@ -331,7 +401,11 @@ impl ScalarFunction for Min {
 pub struct Max;
 
 impl ScalarFunction for Max {
-    fn call(&self, _context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        _context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let a = match args.first() {
             Some(DataValue::Money(m)) => *m,
             Some(DataValue::Int(i)) => Decimal::from(*i),
@@ -358,7 +432,11 @@ impl Units {
 }
 
 impl ScalarFunction for Units {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -370,7 +448,9 @@ impl ScalarFunction for Units {
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let total = self.storage.get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
+        let total =
+            self.storage
+                .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
         Ok(DataValue::Money(total))
     }
 }
@@ -387,7 +467,11 @@ impl MarketValue {
 }
 
 impl ScalarFunction for MarketValue {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -399,10 +483,21 @@ impl ScalarFunction for MarketValue {
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let units = self.storage.get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
-        let rate_id = self.storage.get_unit_rate_id(context.get_entity_id(), account_id)
-            .ok_or_else(|| EvaluationError::InvalidArgument(format!("Account @{} has no linked rate", account_id)))?;
-        let rate = self.storage.get_rate(context.get_entity_id(), &rate_id, date)?;
+        let units =
+            self.storage
+                .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
+        let rate_id = self
+            .storage
+            .get_unit_rate_id(context.get_entity_id(), account_id)
+            .ok_or_else(|| {
+                EvaluationError::InvalidArgument(format!(
+                    "Account @{} has no linked rate",
+                    account_id
+                ))
+            })?;
+        let rate = self
+            .storage
+            .get_rate(context.get_entity_id(), &rate_id, date)?;
 
         Ok(DataValue::Money(units * rate))
     }
@@ -420,7 +515,11 @@ impl UnrealizedGain {
 }
 
 impl ScalarFunction for UnrealizedGain {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -432,12 +531,25 @@ impl ScalarFunction for UnrealizedGain {
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let units = self.storage.get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
-        let rate_id = self.storage.get_unit_rate_id(context.get_entity_id(), account_id)
-            .ok_or_else(|| EvaluationError::InvalidArgument(format!("Account @{} has no linked rate", account_id)))?;
-        let rate = self.storage.get_rate(context.get_entity_id(), &rate_id, date)?;
+        let units =
+            self.storage
+                .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
+        let rate_id = self
+            .storage
+            .get_unit_rate_id(context.get_entity_id(), account_id)
+            .ok_or_else(|| {
+                EvaluationError::InvalidArgument(format!(
+                    "Account @{} has no linked rate",
+                    account_id
+                ))
+            })?;
+        let rate = self
+            .storage
+            .get_rate(context.get_entity_id(), &rate_id, date)?;
         let market_value = units * rate;
-        let cost_basis = self.storage.get_balance(context.get_entity_id(), account_id, date, dim.as_ref())?;
+        let cost_basis =
+            self.storage
+                .get_balance(context.get_entity_id(), account_id, date, dim.as_ref())?;
 
         Ok(DataValue::Money(market_value - cost_basis))
     }
@@ -455,7 +567,11 @@ impl CostBasis {
 }
 
 impl ScalarFunction for CostBasis {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -467,12 +583,16 @@ impl ScalarFunction for CostBasis {
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let units = self.storage.get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
+        let units =
+            self.storage
+                .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
         if units == Decimal::ZERO {
             return Ok(DataValue::Money(Decimal::ZERO));
         }
 
-        let lots = self.storage.get_lots(context.get_entity_id(), account_id, dim.as_ref())?;
+        let lots = self
+            .storage
+            .get_lots(context.get_entity_id(), account_id, dim.as_ref())?;
         let total_cost: Decimal = lots.iter().map(|l| l.units * l.cost_per_unit).sum();
 
         Ok(DataValue::Money(total_cost / units))
@@ -491,7 +611,11 @@ impl Lots {
 }
 
 impl ScalarFunction for Lots {
-    fn call(&self, context: &ExpressionEvaluationContext, args: Vec<DataValue>) -> Result<DataValue, EvaluationError> {
+    fn call(
+        &self,
+        context: &ExpressionEvaluationContext,
+        args: Vec<DataValue>,
+    ) -> Result<DataValue, EvaluationError> {
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -503,7 +627,9 @@ impl ScalarFunction for Lots {
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let lots = self.storage.get_lots(context.get_entity_id(), account_id, dim.as_ref())?;
+        let lots = self
+            .storage
+            .get_lots(context.get_entity_id(), account_id, dim.as_ref())?;
         Ok(DataValue::Lots(lots))
     }
 }
