@@ -100,7 +100,12 @@ fn register_functions(
 }
 
 fn setup() -> (StatementExecutor, ExecutionContext) {
-    let storage: Arc<dyn dblentry::storage::StorageBackend> = Arc::new(InMemoryStorage::new());
+    setup_with_storage(Arc::new(InMemoryStorage::new()))
+}
+
+fn setup_with_storage(
+    storage: Arc<dyn dblentry::storage::StorageBackend>,
+) -> (StatementExecutor, ExecutionContext) {
     let function_registry = FunctionRegistry::new();
     register_functions(&function_registry, &storage);
     let expression_evaluator = Arc::new(ExpressionEvaluator::new(
@@ -127,6 +132,33 @@ fn execute_script(
         results.push(result);
     }
     results
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn waiting_for_a_busy_session_yields_to_other_tasks() {
+    use dblentry::storage::StorageBackend;
+    let storage = Arc::new(InMemoryStorage::new());
+    let (exec, mut ctx) = setup_with_storage(storage.clone());
+    let exec = Arc::new(exec);
+    let (ready, held) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _session = storage.session_lock().lock();
+        ready.send(()).unwrap();
+        // Bound the wait so a regressed, blocking executor fails instead of hanging.
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+    });
+    held.await.unwrap();
+    let script = exec.execute_script_async(&mut ctx, lexer::parse(OPEN_BOOKS).unwrap());
+    tokio::pin!(script);
+    tokio::select! {
+        biased;
+        _ = &mut script => panic!("script completed while the session was held"),
+        _ = tokio::task::yield_now() => release.send(()).unwrap(),
+    }
+    script.await.unwrap();
+    holder.join().unwrap();
 }
 
 #[test]
@@ -2307,16 +2339,7 @@ fn setup_sqlite() -> (StatementExecutor, ExecutionContext) {
 fn setup_sqlite_at(path: &str) -> (StatementExecutor, ExecutionContext) {
     let storage: Arc<dyn dblentry::storage::StorageBackend> =
         Arc::new(dblentry_sqlite::SqliteStorage::new(path).unwrap());
-    let function_registry = FunctionRegistry::new();
-    register_functions(&function_registry, &storage);
-    let expression_evaluator = Arc::new(ExpressionEvaluator::new(
-        Arc::new(function_registry),
-        storage.clone(),
-    ));
-    let exec = StatementExecutor::new(expression_evaluator, storage);
-    let eff_date = time::OffsetDateTime::now_utc().date();
-    let context = ExecutionContext::new(eff_date, QueryVariables::new());
-    (exec, context)
+    setup_with_storage(storage)
 }
 
 const OPEN_BOOKS: &str = "CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY;";
@@ -2603,16 +2626,7 @@ fn setup_postgres() -> (StatementExecutor, ExecutionContext) {
 
     let storage: Arc<dyn dblentry::storage::StorageBackend> =
         Arc::new(PostgresStorage::new(&conn_str).expect("Failed to create PostgresStorage"));
-    let function_registry = FunctionRegistry::new();
-    register_functions(&function_registry, &storage);
-    let expression_evaluator = Arc::new(ExpressionEvaluator::new(
-        Arc::new(function_registry),
-        storage.clone(),
-    ));
-    let exec = StatementExecutor::new(expression_evaluator, storage);
-    let eff_date = time::OffsetDateTime::now_utc().date();
-    let context = ExecutionContext::new(eff_date, QueryVariables::new());
-    (exec, context)
+    setup_with_storage(storage)
 }
 
 fn postgres_available() -> bool {

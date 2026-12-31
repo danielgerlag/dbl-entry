@@ -61,7 +61,7 @@ impl DblEntryService {
     }
 
     #[allow(clippy::result_large_err)]
-    fn execute_fql_with_entity(
+    async fn execute_fql_with_entity(
         &self,
         fql: &str,
         entity_id: &str,
@@ -74,7 +74,8 @@ impl DblEntryService {
         context.entity_id = Arc::from(resolve_entity_id(entity_id));
 
         self.executor
-            .execute_script(&mut context, &statements)
+            .execute_script_async(&mut context, statements)
+            .await
             .map_err(|e| Status::internal(format!("{}", e)))
     }
 }
@@ -105,7 +106,11 @@ impl DblEntry for DblEntryService {
         let mut context = ExecutionContext::new(eff_date, QueryVariables::new());
         context.entity_id = Arc::from(entity_id);
 
-        match self.executor.execute_script(&mut context, &statements) {
+        match self
+            .executor
+            .execute_script_async(&mut context, statements)
+            .await
+        {
             Ok(script_results) => {
                 let mut results = Vec::new();
                 let mut total_journals = 0i32;
@@ -139,8 +144,10 @@ impl DblEntry for DblEntryService {
         request: Request<pb::CreateEntityRequest>,
     ) -> Result<Response<pb::CreateEntityResponse>, Status> {
         let req = request.into_inner();
-        self.storage
-            .create_entity(&req.name)
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || storage.create_entity(&req.name))
+            .await
+            .map_err(|_| Status::internal("entity worker failed"))?
             .map_err(|e| Status::internal(format!("{}", e)))?;
         Ok(Response::new(pb::CreateEntityResponse { success: true }))
     }
@@ -149,9 +156,10 @@ impl DblEntry for DblEntryService {
         &self,
         _request: Request<pb::ListEntitiesRequest>,
     ) -> Result<Response<pb::ListEntitiesResponse>, Status> {
-        let entities: Vec<String> = self
-            .storage
-            .list_entities()
+        let storage = self.storage.clone();
+        let entities: Vec<String> = tokio::task::spawn_blocking(move || storage.list_entities())
+            .await
+            .map_err(|_| Status::internal("entity worker failed"))?
             .iter()
             .map(|e| e.to_string())
             .collect();
@@ -170,7 +178,7 @@ impl DblEntry for DblEntryService {
             req.id,
             req.account_type.to_uppercase()
         );
-        self.execute_fql_with_entity(&fql, &req.entity_id)?;
+        self.execute_fql_with_entity(&fql, &req.entity_id).await?;
         Ok(Response::new(pb::CreateAccountResponse { success: true }))
     }
 
@@ -180,7 +188,7 @@ impl DblEntry for DblEntryService {
     ) -> Result<Response<pb::ListAccountsResponse>, Status> {
         let req = request.into_inner();
         let fql = "GET trial_balance(2099-12-31) AS accounts";
-        let results = self.execute_fql_with_entity(fql, &req.entity_id)?;
+        let results = self.execute_fql_with_entity(fql, &req.entity_id).await?;
 
         let mut accounts = Vec::new();
         if let Some(result) = results.last() {
@@ -214,7 +222,7 @@ impl DblEntry for DblEntryService {
             "GET balance(@{}, {}{}) AS result",
             req.account_id, req.date, dim
         );
-        let results = self.execute_fql_with_entity(&fql, &req.entity_id)?;
+        let results = self.execute_fql_with_entity(&fql, &req.entity_id).await?;
 
         let balance = results
             .last()
@@ -245,7 +253,7 @@ impl DblEntry for DblEntryService {
             "GET statement(@{}, {}, {}{}) AS result",
             req.account_id, req.from_date, req.to_date, dim
         );
-        let results = self.execute_fql_with_entity(&fql, &req.entity_id)?;
+        let results = self.execute_fql_with_entity(&fql, &req.entity_id).await?;
 
         let mut transactions = Vec::new();
         if let Some(result) = results.last() {
@@ -270,7 +278,9 @@ impl DblEntry for DblEntryService {
     ) -> Result<Response<pb::GetTrialBalanceResponse>, Status> {
         let req = request.into_inner();
         let fql = format!("GET trial_balance({}) AS result", req.date);
-        let results = self.execute_fql_with_entity(fql.as_str(), &req.entity_id)?;
+        let results = self
+            .execute_fql_with_entity(fql.as_str(), &req.entity_id)
+            .await?;
 
         let mut items = Vec::new();
         if let Some(result) = results.last() {
@@ -295,7 +305,7 @@ impl DblEntry for DblEntryService {
         let req = request.into_inner();
         validate_identifier(&req.id, "rate ID")?;
         let fql = format!("CREATE RATE {}", req.id);
-        self.execute_fql_with_entity(&fql, &req.entity_id)?;
+        self.execute_fql_with_entity(&fql, &req.entity_id).await?;
         Ok(Response::new(pb::CreateRateResponse { success: true }))
     }
 
@@ -306,7 +316,7 @@ impl DblEntry for DblEntryService {
         let req = request.into_inner();
         validate_identifier(&req.rate_id, "rate ID")?;
         let fql = format!("SET RATE {} {} {}", req.rate_id, req.value, req.date);
-        self.execute_fql_with_entity(&fql, &req.entity_id)?;
+        self.execute_fql_with_entity(&fql, &req.entity_id).await?;
         Ok(Response::new(pb::SetRateResponse { success: true }))
     }
 
@@ -351,7 +361,7 @@ impl DblEntry for DblEntryService {
             .collect();
         fql.push_str(&format!(" {}", ops.join(", ")));
 
-        self.execute_fql_with_entity(&fql, &req.entity_id)?;
+        self.execute_fql_with_entity(&fql, &req.entity_id).await?;
         Ok(Response::new(pb::CreateJournalResponse { success: true }))
     }
 

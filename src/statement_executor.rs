@@ -179,6 +179,28 @@ impl StatementExecutor {
         })
     }
 
+    /// Keep the entire synchronous batch, including the wait for its session,
+    /// off the async workers serving HTTP, gRPC, and runtime timers.
+    pub async fn execute_script_async(
+        self: &Arc<Self>,
+        context: &mut ExecutionContext,
+        statements: Vec<Statement>,
+    ) -> Result<Vec<ExecutionResult>, EvaluationError> {
+        let executor = Arc::clone(self);
+        let mut batch_context = context.clone();
+        let (result, updated) = tokio::task::spawn_blocking(move || {
+            let result = executor.execute_script(&mut batch_context, &statements);
+            (result, batch_context)
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Script worker failed");
+            EvaluationError::General("Script worker failed".into())
+        })?;
+        *context = updated;
+        result
+    }
+
     /// Execute a batch atomically. Explicit transactions are scoped to the batch.
     pub fn execute_script(
         &self,
