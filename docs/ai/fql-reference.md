@@ -4,7 +4,7 @@
 
 ## Overview
 
-FQL is a declarative, SQL-inspired language for double-entry bookkeeping. It operates on **entities** (isolated sets of books), each containing **accounts**, **journals** (transactions), and **rates** (time-varying values). Monetary values use fixed-width decimals with up to 28 fractional digits. Balance queries sum postings at wider precision before converting the result. If a decimal literal, a monetary sum, difference, or product, or a displayed statement balance cannot be represented exactly, the operation returns an error. Division may round to the available decimal precision.
+FQL is a declarative, SQL-inspired language for double-entry bookkeeping. It operates on **entities** (isolated sets of books), each containing **accounts**, **journals** (transactions), and **rates** (time-varying values). Monetary values use fixed-width decimals with up to 28 fractional digits. Balance queries sum postings at wider precision before converting the result. FQL rejects decimal literals and results of decimal `+`, `-` and `*` expressions that cannot be represented exactly. The same check applies to journal entry quantities multiplied by their prices, reported account balances and running statement balances. Division may round to the available decimal precision.
 
 ## Grammar
 
