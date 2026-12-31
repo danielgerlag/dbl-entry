@@ -54,6 +54,7 @@ dblentry-postgres = { path = "crates/dblentry-postgres" }
 paste = "1.0"
 postgres = "0.19"
 rust_decimal_macros = "1.31"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "engine_bench"

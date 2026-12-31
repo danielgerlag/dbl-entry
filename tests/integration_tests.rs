@@ -5300,3 +5300,5 @@ backend_test!(
         assert_money(&result["opened"], "1", "only one day after draw");
     }
 );
+
+mod accounting;
