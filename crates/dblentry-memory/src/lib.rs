@@ -160,6 +160,7 @@ impl StorageBackend for InMemoryStorage {
         entity_id: &str,
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
+        command.validate_balance()?;
         let jid = Uuid::new_v4().as_u128();
         let seq = self.next_sequence();
 

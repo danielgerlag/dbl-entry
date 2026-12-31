@@ -325,6 +325,7 @@ impl StorageBackend for PostgresStorage {
         entity_id: &str,
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
+        command.validate_balance()?;
         let mut client = self.client.lock().unwrap();
         let jid = Uuid::new_v4().to_string();
         let seq = Self::next_sequence(&mut client)?;
