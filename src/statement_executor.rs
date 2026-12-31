@@ -755,7 +755,7 @@ impl StatementExecutor {
             _ => return Err(EvaluationError::InvalidType),
         };
 
-        let proceeds = units * price;
+        let proceeds = multiply_amount(units, price)?;
 
         // Evaluate dimensions for the SELL
         let mut dim_map = BTreeMap::new();
@@ -773,7 +773,7 @@ impl StatementExecutor {
             &sell.method,
             &dim_map,
         )?;
-        let gain_or_loss = proceeds - cost_basis;
+        let gain_or_loss = add_amount(proceeds, -cost_basis)?;
 
         let mut entries = vec![
             LedgerEntryCommand::Debit {

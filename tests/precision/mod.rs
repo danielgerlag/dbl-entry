@@ -195,3 +195,38 @@ backend_test!(
         );
     }
 );
+
+backend_test!(
+    inexact_unit_products_fail_before_depletion,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let tiny = "0.0000000000000000000000000001";
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE ACCOUNT @gain INCOME;
+            SET RATE Price 0.1 2024-01-01;
+            CREATE JOURNAL 2024-01-01, {tiny}, 'Buy'
+                DEBIT @fund {tiny} UNITS AT 1, CREDIT @cash;"
+            ),
+        );
+        for function in [
+            "market_value(@fund",
+            "unrealized_gain(@fund",
+            &format!("convert({tiny}, 'Price'"),
+        ] {
+            must_reject(exec, ctx, &format!("GET {function}, 2024-01-02) AS value"));
+        }
+        must_reject(
+            exec,
+            ctx,
+            &format!(
+                "SELL {tiny} UNITS OF @fund AT 0.1 ON 2024-01-02
+            METHOD FIFO PROCEEDS @cash GAIN_LOSS @gain DESCRIPTION 'Too small';"
+            ),
+        );
+        let result = run_batch(exec, ctx, "GET units(@fund, 2024-01-03) AS remaining");
+        assert_money(&result[0].variables["remaining"], tiny, "rejected sale");
+    }
+);
