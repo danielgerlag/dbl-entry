@@ -5081,3 +5081,30 @@ backend_test!(
         }
     }
 );
+
+backend_test!(
+    accrue_case_distinct_tags,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let results = execute_script(
+            exec,
+            ctx,
+            "
+        CREATE ACCOUNT @loans ASSET;
+        CREATE ACCOUNT @cash ASSET;
+        CREATE ACCOUNT @interest INCOME;
+        CREATE RATE prime;
+        SET RATE prime 0.10 2023-01-01;
+        CREATE JOURNAL 2023-01-01, 3650, 'Carried' FOR Customer='Acme' DEBIT @loans, CREDIT @cash;
+        CREATE JOURNAL 2023-02-01, 7300, 'New' FOR Customer='acme/West' DEBIT @loans, CREDIT @cash;
+        ACCRUE @loans FROM 2023-02-01 TO 2023-02-01 WITH RATE prime COMPOUND DAILY BY Customer
+          INTO JOURNAL 2023-02-02, 'Interest' DEBIT @loans, CREDIT @interest;
+        GET balance(@interest, 2023-02-02) AS total",
+        );
+        assert_eq!(results[results.len() - 2].journals_created, 2);
+        assert_money(
+            &results.last().unwrap().variables["total"],
+            "3",
+            "each posting earns interest once",
+        );
+    }
+);

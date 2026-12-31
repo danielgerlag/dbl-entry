@@ -483,56 +483,34 @@ impl StatementExecutor {
                 "ACCRUE: end date must be on or after start date".into(),
             ));
         }
-        // Opening balances can belong to borrowers with no activity in this period.
-        let dimension_values = self.storage.get_dimension_values(
+        // Include carried balances in the first day, then apply only the
+        // movements on each subsequent day. No per-borrower queries are needed.
+        let mut movements = self.storage.get_accrual_movements(
             &context.entity_id,
             &accrue.account_id,
-            accrue.by_dimension.clone(),
-            Date::MIN,
+            &accrue.by_dimension,
+            start_date,
             end_date,
         )?;
-
-        // A prefix balance includes all its descendants. Subtract each subtree
-        // from its nearest known parent so every posting earns interest once.
-        let dimensions: Vec<_> = dimension_values
-            .iter()
-            .map(|value| {
-                let parent = if let DataValue::String(path) = value.as_ref() {
-                    path.rmatch_indices('/').find_map(|(i, _)| {
-                        dimension_values.get(&DataValue::String(Arc::from(&path[..i])))
-                    })
-                } else {
-                    None
-                };
-                (value, parent)
-            })
-            .collect();
-        let mut amounts = HashMap::new();
-
+        let mut positions = HashMap::new();
         let mut dt = start_date;
         while dt <= end_date {
             let rate = self
                 .storage
                 .get_rate(&context.entity_id, &accrue.rate_id, dt)?;
-
-            let mut balances = HashMap::new();
-            for &(value, parent) in &dimensions {
-                let dim = (accrue.by_dimension.clone(), value.clone());
-                let balance = self.storage.get_balance(
-                    &context.entity_id,
-                    &accrue.account_id,
-                    dt,
-                    Some(&dim),
-                )?;
-                *balances.entry(value).or_insert(Decimal::ZERO) += balance;
-                if let Some(parent) = parent {
-                    *balances.entry(parent).or_insert(Decimal::ZERO) -= balance;
+            if let Some(changes) = movements.remove(&dt) {
+                for (key, amount) in changes {
+                    if !amount.is_zero() {
+                        positions
+                            .entry(key)
+                            .or_insert((Decimal::ZERO, Decimal::ZERO))
+                            .0 += amount;
+                    }
                 }
             }
-            for (value, balance) in balances {
-                let accrued = amounts.entry(value.clone()).or_insert(Decimal::ZERO);
+            for (balance, accrued) in positions.values_mut() {
                 *accrued +=
-                    calc_daily_accural_amount(rate, balance + *accrued, &accrue.compounding);
+                    calc_daily_accural_amount(rate, *balance + *accrued, &accrue.compounding);
             }
 
             dt = match dt.next_day() {
@@ -541,7 +519,7 @@ impl StatementExecutor {
             };
         }
 
-        for (dimension_value, amount) in amounts {
+        for (dimension_value, (_, amount)) in positions {
             let amount = amount.round_dp(2);
             if amount.is_zero() {
                 continue;

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Bound,
     sync::Arc,
 };
@@ -42,6 +42,9 @@ pub enum StorageError {
 
 pub type TransactionId = u64;
 
+/// Net changes per exact dimension value. The first day includes the opening balance.
+pub type AccrualMovements = BTreeMap<Date, HashMap<Arc<DataValue>, Decimal>>;
+
 pub trait StorageBackend: Send + Sync {
     // Entity management
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError>;
@@ -78,6 +81,15 @@ pub trait StorageBackend: Send + Sync {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError>;
+    /// Group by the stored tag without including descendants in parent totals.
+    fn get_accrual_movements(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension_key: &str,
+        from: Date,
+        to: Date,
+    ) -> Result<AccrualMovements, StorageError>;
     fn get_dimension_values(
         &self,
         entity_id: &str,

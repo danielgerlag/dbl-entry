@@ -11,6 +11,7 @@ use rust_decimal::Decimal;
 use time::Date;
 use uuid::Uuid;
 
+use dblentry_core::storage::AccrualMovements;
 use dblentry_core::storage::{StorageBackend, StorageError, TransactionId};
 use dblentry_core::{
     AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
@@ -285,6 +286,34 @@ impl StorageBackend for InMemoryStorage {
         Ok(DataValue::Statement(result))
     }
 
+    fn get_accrual_movements(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension_key: &str,
+        from: Date,
+        to: Date,
+    ) -> Result<AccrualMovements, StorageError> {
+        let entities = self.entities.read().unwrap();
+        let entity = entities
+            .get(entity_id)
+            .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
+        let account = entity
+            .ledger_accounts
+            .get(account_id)
+            .ok_or_else(|| StorageError::AccountNotFound(account_id.to_string()))?;
+        let mut movements = AccrualMovements::new();
+        for (&date, day) in account.days.range(..=to) {
+            if let Some(values) = day.sum_by_dimension.get(dimension_key) {
+                let changes = movements.entry(date.max(from)).or_default();
+                for (key, amount) in values {
+                    *changes.entry(key.clone()).or_default() += amount;
+                }
+            }
+        }
+        Ok(movements)
+    }
+
     fn get_dimension_values(
         &self,
         entity_id: &str,
@@ -552,6 +581,7 @@ impl LedgerStore {
 
 #[derive(Debug, Clone)]
 struct LedgerDay {
+    descendants: HashMap<(Arc<str>, Arc<DataValue>), Decimal>,
     sum_by_dimension: HashMap<Arc<str>, HashMap<Arc<DataValue>, Decimal>>,
     total: Decimal,
     entries: HashMap<u128, Decimal>,
@@ -561,6 +591,7 @@ struct LedgerDay {
 impl LedgerDay {
     pub fn new() -> Self {
         Self {
+            descendants: HashMap::new(),
             sum_by_dimension: HashMap::new(),
             total: Decimal::ZERO,
             entries: HashMap::new(),
@@ -617,19 +648,23 @@ impl LedgerDay {
                 for prefix in ancestor_prefixes(s) {
                     let ancestor_val: Arc<DataValue> =
                         Arc::new(DataValue::String(Arc::from(prefix.as_str())));
-                    *dim_map.entry(ancestor_val).or_insert(Decimal::ZERO) += amount;
+                    *self
+                        .descendants
+                        .entry((dimension.clone(), ancestor_val))
+                        .or_default() += amount;
                 }
             }
         }
     }
 
     pub fn get_balance(&self, dimension: &(Arc<str>, Arc<DataValue>)) -> Decimal {
-        *self
+        let direct = self
             .sum_by_dimension
             .get(&dimension.0)
-            .unwrap_or(&HashMap::new())
-            .get(&dimension.1)
-            .unwrap_or(&Decimal::ZERO)
+            .and_then(|values| values.get(&dimension.1))
+            .copied()
+            .unwrap_or_default();
+        direct + self.descendants.get(dimension).copied().unwrap_or_default()
     }
 
     pub fn get_dimension_values(&self, dimension: Arc<str>) -> HashSet<Arc<DataValue>> {

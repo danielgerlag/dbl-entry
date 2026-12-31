@@ -15,6 +15,7 @@ use rust_decimal::Decimal;
 use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
+use dblentry_core::storage::AccrualMovements;
 use dblentry_core::{
     AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
     LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError,
@@ -739,6 +740,56 @@ impl StorageBackend for SqliteStorage {
         }
 
         Ok(DataValue::Statement(result))
+    }
+
+    fn get_accrual_movements(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension_key: &str,
+        from: Date,
+        to: Date,
+    ) -> Result<AccrualMovements, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT led.dimension_value, max(le.date, ?4), decimal_sum(le.amount)
+             FROM ledger_entries le
+             JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
+             WHERE le.entity_id = ?1 AND le.account_id = ?2 AND led.dimension_key = ?3
+               AND le.date <= ?5
+             GROUP BY 1, 2",
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    entity_id,
+                    account_id,
+                    dimension_key,
+                    date_to_str(from),
+                    date_to_str(to)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let mut movements = AccrualMovements::new();
+        for row in rows {
+            let (value, day, amount) =
+                row.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let key = Arc::new(DataValue::String(Arc::from(value)));
+            movements
+                .entry(str_to_date(&day))
+                .or_default()
+                .insert(key, decimal_value(&amount)?);
+        }
+        Ok(movements)
     }
 
     fn get_dimension_values(
