@@ -3,6 +3,7 @@
 //! This crate provides the `StorageBackend` trait and all associated types,
 //! enabling pluggable storage implementations in separate crates.
 
+pub mod decimal;
 pub mod models;
 pub mod storage;
 pub mod transactions;

@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bigdecimal::BigDecimal;
+use dblentry_core::decimal::{add_amount, decimal_value, ExactSum};
 use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use rusqlite::{params, Connection};
 use rust_decimal::Decimal;
@@ -24,36 +24,24 @@ use dblentry_core::{
 // accumulator and the value returned to the caller in decimal form.
 struct DecimalSum;
 
-fn decimal_value(value: &str) -> Result<Decimal, StorageError> {
-    Decimal::from_str_exact(value).map_err(|e| StorageError::DatabaseError(e.to_string()))
-}
-
-fn add_amount(balance: Decimal, amount: Decimal) -> Result<Decimal, StorageError> {
-    balance
-        .checked_add(amount)
-        .filter(|sum| {
-            sum.checked_sub(balance) == Some(amount) && sum.checked_sub(amount) == Some(balance)
-        })
-        .ok_or_else(|| StorageError::DatabaseError("balance exceeds decimal precision".into()))
-}
-
-impl Aggregate<BigDecimal, String> for DecimalSum {
-    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<BigDecimal> {
-        Ok(BigDecimal::default())
+impl Aggregate<ExactSum, String> for DecimalSum {
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<ExactSum> {
+        Ok(ExactSum::default())
     }
 
-    fn step(&self, ctx: &mut Context<'_>, sum: &mut BigDecimal) -> rusqlite::Result<()> {
+    fn step(&self, ctx: &mut Context<'_>, sum: &mut ExactSum) -> rusqlite::Result<()> {
         let amount = decimal_value(&ctx.get::<String>(0)?)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-        *sum += BigDecimal::new(amount.mantissa().into(), amount.scale().into());
+        sum.push(amount);
         Ok(())
     }
 
-    fn finalize(&self, _: &mut Context<'_>, sum: Option<BigDecimal>) -> rusqlite::Result<String> {
+    fn finalize(&self, _: &mut Context<'_>, sum: Option<ExactSum>) -> rusqlite::Result<String> {
         // Intermediate totals can exceed Decimal::MAX before later entries cancel.
-        let total = sum.unwrap_or_default().normalized().to_plain_string();
-        decimal_value(&total).map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-        Ok(total)
+        sum.unwrap_or_default()
+            .finish()
+            .map(|value| value.to_string())
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
     }
 }
 

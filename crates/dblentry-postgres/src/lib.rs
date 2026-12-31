@@ -1,3 +1,4 @@
+use dblentry_core::decimal::{add_amount, decimal_value};
 use dblentry_core::transactions::{SessionLock, SqlTransactions};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -597,8 +598,7 @@ impl StorageBackend for PostgresStorage {
             }
         };
 
-        Decimal::from_str(&total_str)
-            .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))
+        decimal_value(&total_str)
     }
 
     fn get_statement(
@@ -672,7 +672,7 @@ impl StorageBackend for PostgresStorage {
                 row.get(0)
             }
         };
-        let mut opening_balance = Decimal::from_str(&opening_str).unwrap_or(Decimal::ZERO);
+        let mut opening_balance = decimal_value(&opening_str)?;
 
         // Fetch entries in range
         let query = match dimension {
@@ -728,8 +728,8 @@ impl StorageBackend for PostgresStorage {
             let desc: String = row.get(2);
             let amt_str: String = row.get(3);
 
-            let amount = Decimal::from_str(&amt_str).unwrap_or(Decimal::ZERO);
-            opening_balance += amount;
+            let amount = decimal_value(&amt_str)?;
+            opening_balance = add_amount(opening_balance, amount)?;
             let journal_id = Uuid::parse_str(&jid_str).map(|u| u.as_u128()).unwrap_or(0);
             result.push(StatementTxn {
                 journal_id,
@@ -766,8 +766,7 @@ impl StorageBackend for PostgresStorage {
         for row in rows {
             let value: &str = row.get(0);
             let day = str_to_date(row.get(1));
-            let amount = Decimal::from_str_exact(row.get(2))
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let amount = decimal_value(row.get(2))?;
             let key = Arc::new(DataValue::String(Arc::from(value)));
             movements.entry(day).or_default().insert(key, amount);
         }
@@ -994,8 +993,7 @@ impl StorageBackend for PostgresStorage {
             }
         };
 
-        Decimal::from_str(&total_str)
-            .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))
+        decimal_value(&total_str)
     }
 
     fn deplete_lots(

@@ -632,6 +632,7 @@ dependencies = [
 name = "dblentry-core"
 version = "0.1.0"
 dependencies = [
+ "bigdecimal",
  "parking_lot",
  "rust_decimal",
  "serde",
@@ -679,7 +680,6 @@ dependencies = [
 name = "dblentry-sqlite"
 version = "0.1.0"
 dependencies = [
- "bigdecimal",
  "dblentry-core",
  "rusqlite",
  "rust_decimal",
