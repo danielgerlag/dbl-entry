@@ -2487,7 +2487,13 @@ fn setup_postgres() -> (StatementExecutor, ExecutionContext) {
 
 fn postgres_available() -> bool {
     let conn_str = pg_connection_string();
-    postgres::Client::connect(&conn_str, postgres::NoTls).is_ok()
+    match postgres::Client::connect(&conn_str, postgres::NoTls) {
+        Ok(_) => true,
+        Err(error) if std::env::var_os("DBLENTRY_TEST_POSTGRES_URL").is_some() => {
+            panic!("Configured PostgreSQL test database is unavailable: {error}")
+        }
+        Err(_) => false,
+    }
 }
 
 #[test]
