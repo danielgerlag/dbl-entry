@@ -629,8 +629,9 @@ struct LedgerDay {
     descendants: HashMap<(Arc<str>, Arc<DataValue>), ExactSum>,
     sum_by_dimension: HashMap<Arc<str>, HashMap<Arc<DataValue>, ExactSum>>,
     total: ExactSum,
-    entries: HashMap<u128, Decimal>,
-    entry_by_dimension: HashMap<(Arc<str>, Arc<DataValue>), Vec<u128>>,
+    // Multiple legs of one journal can post to this account. Preserve posting order.
+    entries: Vec<(u128, Decimal)>,
+    entry_by_dimension: HashMap<(Arc<str>, Arc<DataValue>), Vec<usize>>,
 }
 
 impl LedgerDay {
@@ -639,7 +640,7 @@ impl LedgerDay {
             descendants: HashMap::new(),
             sum_by_dimension: HashMap::new(),
             total: ExactSum::default(),
-            entries: HashMap::new(),
+            entries: Vec::new(),
             entry_by_dimension: HashMap::new(),
         }
     }
@@ -650,13 +651,14 @@ impl LedgerDay {
         amount: Decimal,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) {
-        self.entries.insert(journal_id, amount);
+        let index = self.entries.len();
+        self.entries.push((journal_id, amount));
         for (k, v) in dimensions {
             let e = self
                 .entry_by_dimension
                 .entry((k.clone(), v.clone()))
                 .or_default();
-            e.push(journal_id);
+            e.push(index);
             // Also index at ancestor prefixes for hierarchical matching
             if let DataValue::String(s) = v.as_ref() {
                 for prefix in ancestor_prefixes(s) {
@@ -666,9 +668,7 @@ impl LedgerDay {
                         .entry_by_dimension
                         .entry((k.clone(), ancestor_val))
                         .or_default();
-                    if !e.contains(&journal_id) {
-                        e.push(journal_id);
-                    }
+                    e.push(index);
                 }
             }
         }
@@ -713,26 +713,16 @@ impl LedgerDay {
         &self,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Vec<(u128, Decimal)> {
-        let mut result = Vec::new();
-
         match dimension {
-            Some(dimension) => {
-                if let Some(jids) = self.entry_by_dimension.get(dimension) {
-                    for jid in jids {
-                        if let Some(amt) = self.entries.get(jid) {
-                            result.push((*jid, *amt))
-                        }
-                    }
-                };
-            }
-            None => {
-                for (jid, amt) in self.entries.iter() {
-                    result.push((*jid, *amt));
-                }
-            }
+            Some(key) => self
+                .entry_by_dimension
+                .get(key)
+                .into_iter()
+                .flatten()
+                .map(|&index| self.entries[index])
+                .collect(),
+            None => self.entries.clone(),
         }
-
-        result
     }
 }
 
