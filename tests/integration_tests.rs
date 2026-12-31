@@ -4790,6 +4790,33 @@ backend_test!(
 );
 
 #[test]
+fn journal_totals_allow_exact_rescaling_only() {
+    let (exec, mut ctx) = setup();
+    execute_script(
+        &exec,
+        &mut ctx,
+        "
+        CREATE ACCOUNT @bank ASSET;
+        CREATE ACCOUNT @extra ASSET;
+        CREATE ACCOUNT @equity EQUITY;
+        CREATE JOURNAL 2024-01-01, 11, 'Exact rescale'
+            DEBIT @bank 10, DEBIT @extra 1.0000000000000000000000000000, CREDIT @equity;
+        CREATE JOURNAL 2024-01-02, 100, 'Zero split'
+            DEBIT @bank, CREDIT @equity 100, CREDIT @extra 0.00;",
+    );
+    let rounded = lexer::parse(
+        "CREATE JOURNAL 2024-01-03, 10, 'Lost digit'
+        DEBIT @bank 10, DEBIT @extra 0.0000000000000000000000000001, CREDIT @equity",
+    )
+    .unwrap();
+    let error = exec.execute(&mut ctx, &rounded[0]).unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds decimal precision"),
+        "{error}"
+    );
+}
+
+#[test]
 fn test_unbalanced_journal_explicit_amounts_rejected() {
     let (exec, mut ctx) = setup();
     execute_script(

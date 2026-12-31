@@ -32,10 +32,12 @@ impl CreateJournalCommand {
                 }
             };
             // Decimal can reduce scale to fit a sum. Never round away an imbalance.
-            let scale = total.scale().max(amount.scale());
             *total = total
                 .checked_add(amount)
-                .filter(|sum| sum.scale() == scale)
+                .filter(|sum| {
+                    sum.checked_sub(*total) == Some(amount)
+                        && sum.checked_sub(amount) == Some(*total)
+                })
                 .ok_or_else(|| UnbalancedJournal("total exceeds decimal precision".into()))?;
         }
         if !has_debit || !has_credit {
