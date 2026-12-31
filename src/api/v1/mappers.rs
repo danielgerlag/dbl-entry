@@ -198,6 +198,11 @@ pub fn map_evaluation_error(e: &EvaluationError) -> ApiErrorDto {
 
 pub fn map_storage_error(e: &StorageError) -> ApiErrorDto {
     match e {
+        StorageError::UnbalancedJournal(_) => ApiErrorDto {
+            code: "UNBALANCED_JOURNAL".to_string(),
+            message: e.to_string(),
+            details: None,
+        },
         StorageError::AccountNotFound(_) => ApiErrorDto {
             code: "ACCOUNT_NOT_FOUND".to_string(),
             message: e.to_string(),
