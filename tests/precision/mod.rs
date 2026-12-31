@@ -33,6 +33,25 @@ fn rejects_inexact_literals_and_arithmetic_before_posting() {
 }
 
 backend_test!(
+    same_day_balances_follow_posting_order,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        use rust_decimal::Decimal;
+        let results = run_batch(exec, ctx, &format!("{OPEN_BOOKS}
+            CREATE JOURNAL 2024-01-01, 79228162514264337593543950335.0, 'Maximum' DEBIT @bank, CREDIT @equity;
+            CREATE JOURNAL 2024-01-01, 1, 'Withdrawal' CREDIT @bank, DEBIT @equity;
+            CREATE JOURNAL 2024-01-01, 1, 'Refund' DEBIT @bank, CREDIT @equity;
+            GET statement(@bank, 2024-01-01, 2024-01-01) AS stmt;"));
+        let DataValue::Statement(rows) = &results.last().unwrap().variables["stmt"] else {
+            panic!("expected statement")
+        };
+        assert_eq!(
+            rows.iter().map(|row| row.balance).collect::<Vec<_>>(),
+            [Decimal::MAX, Decimal::MAX - Decimal::ONE, Decimal::MAX]
+        );
+    }
+);
+
+backend_test!(
     exact_ledger_aggregation,
     |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
         let tiny = "0.0000000000000000000000000001";
