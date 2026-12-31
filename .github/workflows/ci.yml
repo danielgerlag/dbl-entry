@@ -57,6 +57,16 @@ jobs:
       - name: Build release
         run: cargo build --release
 
+      - name: Verify concurrent HTTP commits across server and database restarts
+        env:
+          DBLENTRY_TEST_POSTGRES_URL: host=localhost user=dblentry password=dblentry dbname=dblentry
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          python3 tests/http_durability.py write "$RUNNER_TEMP/durability"
+          docker restart "$PG_CONTAINER"
+          timeout 60 bash -c 'until pg_isready -h localhost -U dblentry; do sleep 1; done'
+          python3 tests/http_durability.py verify "$RUNNER_TEMP/durability"
+
   docker:
     name: Docker Build
     runs-on: ubuntu-latest
