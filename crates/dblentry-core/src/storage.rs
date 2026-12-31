@@ -46,6 +46,13 @@ pub type TransactionId = u64;
 pub type AccrualMovements = BTreeMap<Date, HashMap<Arc<DataValue>, Decimal>>;
 
 pub trait StorageBackend: Send + Sync {
+    /// Serialize batches sharing a connection or an in-memory snapshot.
+    /// Single-session implementations should also hold this lock for each operation.
+    fn session_lock(&self) -> &crate::transactions::SessionLock {
+        static FALLBACK: crate::transactions::SessionLock = parking_lot::const_reentrant_mutex(());
+        &FALLBACK
+    }
+
     // Entity management
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError>;
     fn list_entities(&self) -> Vec<Arc<str>>;

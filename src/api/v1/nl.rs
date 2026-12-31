@@ -141,7 +141,22 @@ pub async fn nl_handler(
         );
     }
 
-    let system_prompt = build_system_prompt(&schema_state, req.entity.as_deref());
+    let entity = req.entity.clone();
+    let Ok(system_prompt) =
+        tokio::task::spawn_blocking(move || build_system_prompt(&schema_state, entity.as_deref()))
+            .await
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(NlResponse {
+                success: false,
+                fql: None,
+                result: None,
+                explanation: None,
+                error: Some("Schema worker failed".to_string()),
+            }),
+        );
+    };
 
     let fql = match call_llm(&nl_state.config, &system_prompt, &req.prompt).await {
         Ok(fql) => fql,
@@ -204,7 +219,7 @@ pub async fn nl_handler(
                     context.entity_id = Arc::from(entity.as_str());
                 }
 
-                match exec.execute_script(&mut context, &statements) {
+                match exec.execute_script_async(&mut context, statements).await {
                     Ok(results) => {
                         let mut output = String::new();
                         let mut total_journals = 0;

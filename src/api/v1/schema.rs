@@ -99,12 +99,11 @@ fn get_function_info(name: &str) -> FunctionInfo {
 }
 
 pub async fn schema_overview(Extension(schema_state): Extension<SchemaState>) -> impl IntoResponse {
-    let entities: Vec<String> = schema_state
-        .storage
-        .list_entities()
-        .iter()
-        .map(|e| e.to_string())
-        .collect();
+    let storage = schema_state.storage;
+    let Ok(entities) = tokio::task::spawn_blocking(move || storage.list_entities()).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let entities: Vec<String> = entities.iter().map(|e| e.to_string()).collect();
 
     let functions: Vec<FunctionInfo> = schema_state
         .function_registry
@@ -117,12 +116,19 @@ pub async fn schema_overview(Extension(schema_state): Extension<SchemaState>) ->
         entities,
         functions,
     })
+    .into_response()
 }
 
 pub async fn schema_entity(
     Extension(schema_state): Extension<SchemaState>,
     Path(entity_id): Path<String>,
 ) -> impl IntoResponse {
+    tokio::task::spawn_blocking(move || load_schema(schema_state, entity_id))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn load_schema(schema_state: SchemaState, entity_id: String) -> axum::response::Response {
     if !schema_state.storage.entity_exists(&entity_id) {
         return (
             StatusCode::NOT_FOUND,

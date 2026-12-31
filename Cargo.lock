@@ -632,6 +632,7 @@ dependencies = [
 name = "dblentry-core"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
  "rust_decimal",
  "serde",
  "thiserror 1.0.44",
@@ -669,6 +670,7 @@ dependencies = [
  "postgres",
  "rust_decimal",
  "time",
+ "tokio",
  "tracing",
  "uuid",
 ]

@@ -362,7 +362,7 @@ COMMIT;
 ROLLBACK;
 ```
 
-Explicit ACID transactions. Additionally, every batch submitted without explicit `BEGIN`/`COMMIT` is implicitly wrapped in a transaction — if any statement fails, the entire batch rolls back.
+Each batch is atomic. Within a batch, `BEGIN` starts a block. `COMMIT` keeps its changes in the batch and `ROLLBACK` discards them. Close each block before starting another. An error anywhere in the batch, including an unmatched transaction command, rolls back the entire batch.
 
 ## Built-in Functions
 

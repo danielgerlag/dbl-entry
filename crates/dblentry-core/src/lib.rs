@@ -5,6 +5,7 @@
 
 pub mod models;
 pub mod storage;
+pub mod transactions;
 
 // Re-export key types at crate root for convenience
 pub use models::read::JournalEntry;

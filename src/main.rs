@@ -118,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(SqliteStorage::new(&config.storage.sqlite_path)?)
         }
         "postgres" => {
-            tracing::info!(url = %config.storage.postgres_url, "Using PostgreSQL storage backend");
+            tracing::info!("Using PostgreSQL storage backend");
             Arc::new(PostgresStorage::new(&config.storage.postgres_url)?)
         }
         _ => {
@@ -338,7 +338,7 @@ async fn fql_handler(
     let eff_date = time::OffsetDateTime::now_utc().date();
     let mut context = ExecutionContext::new(eff_date, QueryVariables::new());
 
-    match exec.execute_script(&mut context, &statements) {
+    match exec.execute_script_async(&mut context, statements).await {
         Ok(script_results) => {
             let mut results = Vec::new();
             let mut total_journals = 0usize;
@@ -553,13 +553,16 @@ async fn rest_list_accounts(State(exec): State<Arc<StatementExecutor>>) -> impl 
     execute_fql_rest(&exec, fql).await
 }
 
-async fn rest_list_entities(State(exec): State<Arc<StatementExecutor>>) -> Json<Vec<String>> {
-    let entities = exec
-        .list_entities()
+async fn rest_list_entities(
+    State(exec): State<Arc<StatementExecutor>>,
+) -> Result<Json<Vec<String>>, StatusCode> {
+    let entities = tokio::task::spawn_blocking(move || exec.list_entities())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .iter()
         .map(|entity| entity.to_string())
         .collect();
-    Json(entities)
+    Ok(Json(entities))
 }
 
 async fn rest_create_entity(
@@ -745,7 +748,7 @@ async fn rest_trial_balance(
 }
 
 async fn execute_fql_rest(
-    exec: &StatementExecutor,
+    exec: &Arc<StatementExecutor>,
     fql: &str,
 ) -> (StatusCode, Json<RestResponse<String>>) {
     let statements = match lexer::parse(fql) {
@@ -762,15 +765,14 @@ async fn execute_fql_rest(
     let mut context = ExecutionContext::new(eff_date, QueryVariables::new());
     let mut output = String::new();
 
-    for statement in &statements {
-        match exec.execute(&mut context, statement) {
-            Ok(result) => {
-                let s = format_execution_result(&result);
-                if !s.trim().is_empty() {
-                    output.push_str(&s);
-                }
-            }
-            Err(e) => return rest_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e)),
+    let results = match exec.execute_script_async(&mut context, statements).await {
+        Ok(results) => results,
+        Err(e) => return rest_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    for result in results {
+        let s = format_execution_result(&result);
+        if !s.trim().is_empty() {
+            output.push_str(&s);
         }
     }
 

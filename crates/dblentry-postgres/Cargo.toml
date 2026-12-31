@@ -5,6 +5,7 @@ edition = "2021"
 description = "PostgreSQL storage backend for DblEntry"
 
 [dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }
 dblentry-core = { path = "../dblentry-core" }
 postgres = "0.19"
 rust_decimal = { version = "1.31", features = ["maths"] }
