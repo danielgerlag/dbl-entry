@@ -730,18 +730,21 @@ impl StorageBackend for PostgresStorage {
     ) -> Result<HashSet<Arc<DataValue>>, StorageError> {
         let mut client = self.client.lock().unwrap();
 
+        // Ledger dates are text. In some collations a negative sentinel year
+        // sorts after positive years, so omit the lower bound for all history.
+        let lower_bound = (from != Date::MIN).then(|| date_to_str(from));
         let rows = client
             .query(
                 "SELECT DISTINCT led.dimension_value
                  FROM ledger_entries le
                  JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                  WHERE le.entity_id = $1 AND le.account_id = $2 AND led.dimension_key = $3
-                   AND le.date >= $4 AND le.date <= $5",
+                   AND ($4::text IS NULL OR le.date >= $4) AND le.date <= $5",
                 &[
                     &entity_id,
                     &account_id,
                     &dimension_key.as_ref(),
-                    &date_to_str(from),
+                    &lower_bound,
                     &date_to_str(to),
                 ],
             )
