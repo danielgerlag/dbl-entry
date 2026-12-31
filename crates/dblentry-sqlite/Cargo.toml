@@ -5,6 +5,7 @@ edition = "2021"
 description = "SQLite storage backend for DblEntry"
 
 [dependencies]
+bigdecimal = "0.4.11"
 dblentry-core = { path = "../dblentry-core" }
 rusqlite = { version = "0.31", features = ["bundled", "functions"] }
 rust_decimal = { version = "1.31", features = ["maths"] }

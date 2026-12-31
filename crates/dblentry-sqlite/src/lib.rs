@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use bigdecimal::BigDecimal;
 use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use rusqlite::{params, Connection};
 use rust_decimal::Decimal;
@@ -37,20 +38,23 @@ fn add_amount(balance: Decimal, amount: Decimal) -> Result<Decimal, StorageError
         .ok_or_else(|| StorageError::DatabaseError("balance exceeds decimal precision".into()))
 }
 
-impl Aggregate<Decimal, String> for DecimalSum {
-    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<Decimal> {
-        Ok(Decimal::ZERO)
+impl Aggregate<BigDecimal, String> for DecimalSum {
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<BigDecimal> {
+        Ok(BigDecimal::default())
     }
 
-    fn step(&self, ctx: &mut Context<'_>, sum: &mut Decimal) -> rusqlite::Result<()> {
-        *sum = decimal_value(&ctx.get::<String>(0)?)
-            .and_then(|amount| add_amount(*sum, amount))
+    fn step(&self, ctx: &mut Context<'_>, sum: &mut BigDecimal) -> rusqlite::Result<()> {
+        let amount = decimal_value(&ctx.get::<String>(0)?)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        *sum += BigDecimal::new(amount.mantissa().into(), amount.scale().into());
         Ok(())
     }
 
-    fn finalize(&self, _: &mut Context<'_>, sum: Option<Decimal>) -> rusqlite::Result<String> {
-        Ok(sum.unwrap_or_default().to_string())
+    fn finalize(&self, _: &mut Context<'_>, sum: Option<BigDecimal>) -> rusqlite::Result<String> {
+        // Intermediate totals can exceed Decimal::MAX before later entries cancel.
+        let total = sum.unwrap_or_default().normalized().to_plain_string();
+        decimal_value(&total).map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        Ok(total)
     }
 }
 
@@ -1209,6 +1213,84 @@ impl StorageBackend for SqliteStorage {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn only_the_final_aggregate_must_fit_in_decimal() {
+        let store = SqliteStorage::new(":memory:").unwrap();
+        for (id, account_type) in [
+            ("bank", AccountType::Asset),
+            ("equity", AccountType::Equity),
+        ] {
+            store
+                .create_account(
+                    "default",
+                    &AccountExpression {
+                        id: Arc::from(id),
+                        account_type,
+                        unit_rate_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        let start = Date::from_calendar_date(2024, Month::January, 1).unwrap();
+        for (day, amount) in [
+            Decimal::MAX,
+            Decimal::ONE,
+            Decimal::NEGATIVE_ONE,
+            Decimal::ZERO,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .create_journal(
+                    "default",
+                    &CreateJournalCommand {
+                        date: start + time::Duration::days(day as i64),
+                        description: Arc::from("Boundary"),
+                        amount,
+                        ledger_entries: vec![
+                            LedgerEntryCommand::Debit {
+                                account_id: Arc::from("bank"),
+                                amount,
+                                units: None,
+                            },
+                            LedgerEntryCommand::Credit {
+                                account_id: Arc::from("equity"),
+                                amount,
+                                units: None,
+                            },
+                        ],
+                        dimensions: BTreeMap::new(),
+                    },
+                )
+                .unwrap();
+        }
+        let overflow = start.next_day().unwrap();
+        assert!(store
+            .get_balance("default", "bank", overflow, None)
+            .is_err());
+        let restored = overflow.next_day().unwrap();
+        assert_eq!(
+            store
+                .get_balance("default", "bank", restored, None)
+                .unwrap(),
+            Decimal::MAX
+        );
+        let stmt = store
+            .get_statement(
+                "default",
+                "bank",
+                Bound::Excluded(restored),
+                Bound::Unbounded,
+                None,
+            )
+            .unwrap();
+        let DataValue::Statement(rows) = stmt else {
+            panic!("expected statement")
+        };
+        assert_eq!(rows[0].balance, Decimal::MAX);
+    }
 
     #[test]
     fn test_sqlite_basic_operations() {
