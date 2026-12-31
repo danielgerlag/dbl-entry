@@ -127,6 +127,28 @@ impl StatementExecutor {
         context: &mut ExecutionContext,
         statement: &Statement,
     ) -> Result<ExecutionResult, EvaluationError> {
+        // SELL depletes lots before validating the gain and posting its journal.
+        // Standalone calls need the same rollback boundary as a complete script.
+        if matches!(statement, Statement::Sell(_)) {
+            let mut sale_context = context.clone();
+            // Keep an explicit caller transaction intact. The storage backend
+            // opens a savepoint for this one-statement script when needed.
+            sale_context.transaction_id = None;
+            let results =
+                self.execute_script(&mut sale_context, std::slice::from_ref(statement))?;
+            return Ok(results
+                .into_iter()
+                .next()
+                .expect("one result per statement"));
+        }
+        self.execute_statement(context, statement)
+    }
+
+    fn execute_statement(
+        &self,
+        context: &mut ExecutionContext,
+        statement: &Statement,
+    ) -> Result<ExecutionResult, EvaluationError> {
         Ok(match statement {
             Statement::Create(c) => match c {
                 CreateCommand::Account(a) => self.create_account(context, a)?,
@@ -222,7 +244,7 @@ impl StatementExecutor {
         };
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            results.push(self.execute(&mut script.context, statement)?);
+            results.push(self.execute_statement(&mut script.context, statement)?);
         }
         if script.context.transaction_id.is_some() {
             return Err(EvaluationError::General(

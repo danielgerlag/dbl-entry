@@ -249,3 +249,64 @@ backend_test!(
         assert_money(&result[0].variables["remaining"], tiny, "rejected sale");
     }
 );
+
+backend_test!(
+    standalone_sale_rolls_back_depletion_on_error,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let tiny = "0.0000000000000000000000000001";
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE ACCOUNT @gain INCOME;
+            CREATE JOURNAL 2024-01-01, {tiny}, 'Buy'
+                DEBIT @fund 1 UNITS AT {tiny}, CREDIT @cash;"
+            ),
+        );
+        let sale = |price: &str, cash: &str| {
+            lexer::parse(&format!(
+                "SELL 1 UNITS OF @fund AT {price} ON 2024-01-02
+             METHOD FIFO PROCEEDS @{cash} GAIN_LOSS @gain DESCRIPTION 'Sale';"
+            ))
+            .unwrap()
+            .remove(0)
+        };
+        for (price, cash, expected) in [
+            ("10", "cash", "precision"),
+            (tiny, "missing", "account not found"),
+        ] {
+            let error = exec.execute(ctx, &sale(price, cash)).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            let check = lexer::parse(
+                "GET units(@fund, 2024-01-03) AS remaining,
+                balance(@cash, 2024-01-03) AS cash, balance(@fund, 2024-01-03) AS basis",
+            )
+            .unwrap();
+            let result = exec.execute(ctx, &check[0]).unwrap();
+            assert_money(
+                &result.variables["remaining"],
+                "1",
+                "holding after failed sale",
+            );
+            assert_money(
+                &result.variables["cash"],
+                &format!("-{tiny}"),
+                "cash after failed sale",
+            );
+            assert_money(&result.variables["basis"], tiny, "basis after failed sale");
+        }
+        exec.execute(ctx, &lexer::parse("BEGIN").unwrap()[0])
+            .unwrap();
+        let outer = ctx.transaction_id;
+        assert!(exec.execute(ctx, &sale("10", "cash")).is_err());
+        assert_eq!(ctx.transaction_id, outer);
+        exec.execute(ctx, &sale(tiny, "cash")).unwrap();
+        exec.execute(ctx, &lexer::parse("ROLLBACK").unwrap()[0])
+            .unwrap();
+        // Rolling back the caller's transaction restores the successfully sold lot.
+        exec.execute(ctx, &sale(tiny, "cash")).unwrap();
+        let result = run_batch(exec, ctx, "GET units(@fund, 2024-01-03) AS remaining");
+        assert_money(&result[0].variables["remaining"], "0", "successful retry");
+    }
+);
