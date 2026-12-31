@@ -1,3 +1,4 @@
+use dblentry_core::decimal::SplitRatio;
 use dblentry_core::decimal::{add_amount, ExactSum};
 use dblentry_core::transactions::SessionLock;
 use std::{
@@ -454,7 +455,7 @@ impl StorageBackend for InMemoryStorage {
             .get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
         match entity.lot_stores.get(account_id) {
-            Some(store) => Ok(store.total_units_filtered(dimension)),
+            Some(store) => store.total_units_filtered(dimension),
             None => Err(StorageError::Other(format!(
                 "Account @{} is not a unit account",
                 account_id
@@ -494,6 +495,18 @@ impl StorageBackend for InMemoryStorage {
         new_per_old: Decimal,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
+        self.split_lots_by_ratio(entity_id, account_id, new_per_old, Decimal::ONE, dimension)
+    }
+
+    fn split_lots_by_ratio(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        new_units: Decimal,
+        old_units: Decimal,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError> {
+        let ratio = SplitRatio::new(new_units, old_units)?;
         let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let entity = entities
@@ -502,8 +515,7 @@ impl StorageBackend for InMemoryStorage {
         let store = entity.lot_stores.get_mut(account_id).ok_or_else(|| {
             StorageError::Other(format!("Account @{} is not a unit account", account_id))
         })?;
-        store.split_filtered(new_per_old, dimension);
-        Ok(())
+        store.split_filtered(ratio, dimension)
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
@@ -857,16 +869,17 @@ impl LotStoreData {
         self.lots.iter().map(|l| l.units_remaining).sum()
     }
 
-    fn total_units_filtered(&self, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Decimal {
-        match dimension {
-            Some(filter) => self
-                .lots
-                .iter()
-                .filter(|l| dimension_matches(&l.dimensions, filter))
-                .map(|l| l.units_remaining)
-                .sum(),
-            None => self.total_units(),
+    fn total_units_filtered(
+        &self,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Decimal, StorageError> {
+        let mut sum = ExactSum::default();
+        for lot in &self.lots {
+            if dimension.is_none_or(|filter| dimension_matches(&lot.dimensions, filter)) {
+                sum.push(lot.units_remaining);
+            }
         }
+        sum.finish()
     }
 
     fn open_lots(&self) -> Vec<LotItem> {
@@ -1100,20 +1113,24 @@ impl LotStoreData {
 
     fn split_filtered(
         &mut self,
-        new_per_old: Decimal,
+        ratio: SplitRatio,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
-    ) {
+    ) -> Result<(), StorageError> {
+        // Validate all results before mutating any lot, even outside a script.
+        let mut changes = Vec::new();
         for lot in &mut self.lots {
-            let matches = match dimension {
-                Some(filter) => dimension_matches(&lot.dimensions, filter),
-                None => true,
-            };
-            if matches {
-                lot.units_remaining *= new_per_old;
-                if new_per_old > Decimal::ZERO {
-                    lot.cost_per_unit /= new_per_old;
-                }
+            if lot.units_remaining > Decimal::ZERO
+                && dimension.is_none_or(|filter| dimension_matches(&lot.dimensions, filter))
+            {
+                let units = ratio.units(lot.units_remaining)?;
+                let price = ratio.price(lot.cost_per_unit)?;
+                changes.push((lot, units, price));
             }
         }
+        for (lot, units, price) in changes {
+            lot.units_remaining = units;
+            lot.cost_per_unit = price;
+        }
+        Ok(())
     }
 }

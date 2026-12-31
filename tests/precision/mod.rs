@@ -88,3 +88,110 @@ backend_test!(
         );
     }
 );
+
+const FUND: &str =
+    "CREATE RATE Price; CREATE ACCOUNT @fund ASSET UNITS 'Price'; CREATE ACCOUNT @cash ASSET;";
+
+backend_test!(
+    fractional_unit_totals,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let result = run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE JOURNAL 2024-01-01, 10000000000000, 'Large' FOR Desk='US/West'
+                DEBIT @fund 10000000000000 UNITS AT 1, CREDIT @cash;
+            CREATE JOURNAL 2024-01-02, 0.01, 'Fraction' FOR Desk='US/West'
+                DEBIT @fund 0.01 UNITS AT 1, CREDIT @cash;
+            GET units(@fund, 2024-01-03) AS total,
+                units(@fund, 2024-01-03, Desk='US') AS filtered;"
+            ),
+        );
+        for key in ["total", "filtered"] {
+            assert_money(
+                &result.last().unwrap().variables[key],
+                "10000000000000.01",
+                key,
+            );
+        }
+    }
+);
+
+backend_test!(
+    exact_lot_splits,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let result = run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE JOURNAL 2024-01-01, 30000000000000.03, 'Purchase'
+                DEBIT @fund 3 UNITS AT 10000000000000.01, CREDIT @cash;
+            SPLIT @fund 1 FOR 3 2024-01-02;
+            GET units(@fund, 2024-01-02) AS remaining, lots(@fund, 2024-01-02) AS merged;
+            SPLIT @fund 3 FOR 1 2024-01-03;
+            GET lots(@fund, 2024-01-03) AS original;"
+            ),
+        );
+        let merged = &result[result.len() - 3].variables;
+        assert_money(&merged["remaining"], "1", "three units consolidate to one");
+        for (value, price) in [
+            (&merged["merged"], "30000000000000.03"),
+            (
+                &result.last().unwrap().variables["original"],
+                "10000000000000.01",
+            ),
+        ] {
+            let DataValue::Lots(lots) = value else {
+                panic!("expected lots")
+            };
+            assert_eq!(lots.len(), 1);
+            assert_money(&DataValue::Money(lots[0].cost_per_unit), price, "price");
+            assert_money(
+                &DataValue::Money(lots[0].total_cost),
+                "30000000000000.03",
+                "total cost",
+            );
+        }
+    }
+);
+
+backend_test!(
+    split_errors_leave_all_lots_unchanged,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE JOURNAL 2024-01-01, 9, 'First' DEBIT @fund 3 UNITS AT 3, CREDIT @cash;
+            CREATE JOURNAL 2024-01-02, 1, 'Second' DEBIT @fund 1 UNITS AT 1, CREDIT @cash;"
+            ),
+        );
+        // Exercise standalone storage calls too. Only the second lot needs a
+        // recurring unit quantity, so the first must not be partially updated.
+        for ratio in ["1 FOR 3", "0 FOR 1", "1 FOR 0", "1 FOR -2"] {
+            let split = lexer::parse(&format!("SPLIT @fund {ratio} 2024-01-03")).unwrap();
+            assert!(exec.execute(ctx, &split[0]).is_err(), "{ratio}");
+            let current = run_batch(exec, ctx, "GET lots(@fund, 2024-01-03) AS holdings");
+            let DataValue::Lots(lots) = &current[0].variables["holdings"] else {
+                panic!("expected lots")
+            };
+            assert_eq!(lots.len(), 2);
+            assert_eq!((lots[0].units, lots[0].cost_per_unit), (3.into(), 3.into()));
+            assert_eq!((lots[1].units, lots[1].cost_per_unit), (1.into(), 1.into()));
+        }
+        let valid = run_batch(
+            exec,
+            ctx,
+            "SPLIT @fund 3 FOR 1 2024-01-04;
+            GET units(@fund, 2024-01-04) AS total",
+        );
+        assert_money(
+            &valid[1].variables["total"],
+            "12",
+            "valid split after errors",
+        );
+    }
+);

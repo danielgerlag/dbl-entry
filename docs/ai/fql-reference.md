@@ -342,7 +342,7 @@ SELL 3 UNITS OF @stock_aapl AT 180 ON 2024-07-01
 SPLIT @account new FOR old date;
 ```
 
-Records a stock split, adjusting all open lot units and cost basis proportionally. `new FOR old` describes the split ratio (e.g., `3 FOR 1` triples the units and reduces cost per unit by a factor of 3).
+Records a stock split, adjusting all open lot units and cost basis proportionally. `new FOR old` describes the split ratio (e.g., `3 FOR 1` triples the units and reduces cost per unit by a factor of 3). Both sides must be positive. The engine applies the ratio to each lot before dividing. If a resulting unit count cannot be represented exactly, the entire split fails. Recurring per-unit prices round to the available decimal precision.
 
 ```sql
 -- 2-for-1 stock split

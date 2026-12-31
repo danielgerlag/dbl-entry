@@ -1,3 +1,4 @@
+use dblentry_core::decimal::SplitRatio;
 use dblentry_core::decimal::{add_amount, decimal_value};
 use dblentry_core::transactions::{SessionLock, SqlTransactions};
 use std::{
@@ -1164,42 +1165,57 @@ impl StorageBackend for PostgresStorage {
         new_per_old: Decimal,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
+        self.split_lots_by_ratio(entity_id, account_id, new_per_old, Decimal::ONE, dimension)
+    }
+
+    fn split_lots_by_ratio(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        new_units: Decimal,
+        old_units: Decimal,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError> {
+        let ratio = SplitRatio::new(new_units, old_units)?;
         let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
-        let ratio_str = new_per_old.to_string();
-
-        match dimension {
-            Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
-                let escaped_dim_val_str = escape_like(&dim_val_str);
-                client
-                    .execute(
-                        "UPDATE lots SET
-                            units_remaining = (units_remaining::NUMERIC * $3::NUMERIC)::TEXT,
-                            cost_per_unit = (cost_per_unit::NUMERIC / $3::NUMERIC)::TEXT
-                         WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0
-                           AND EXISTS (
-                             SELECT 1 FROM lot_dimensions ld
-                             WHERE ld.lot_id = lots.id AND ld.dimension_key = $4
-                               AND (ld.dimension_value = $5 OR ld.dimension_value LIKE $6 || '/%' ESCAPE '\\')
-                           )",
-                        &[&entity_id, &account_id, &ratio_str, &dim_key.as_ref(), &dim_val_str, &escaped_dim_val_str],
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let (key, value) = dimension
+            .map(|(key, value)| (Some(key.as_ref()), data_value_to_str(value)))
+            .unwrap_or_default();
+        let tx = self.begin_transaction()?;
+        let result = (|| -> Result<(), StorageError> {
+            let mut client = self.client.lock().unwrap();
+            let rows = client.query(
+                "SELECT id, units_remaining, cost_per_unit FROM lots
+                 WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0
+                   AND ($3::TEXT IS NULL OR EXISTS (
+                     SELECT 1 FROM lot_dimensions ld
+                     WHERE ld.lot_id = lots.id AND ld.dimension_key = $3
+                       AND (ld.dimension_value = $4 OR ld.dimension_value LIKE $5 || '/%' ESCAPE '\\')
+                   )) ORDER BY id FOR UPDATE",
+                &[&entity_id,&account_id,&key,&value,&escape_like(&value)]
+            ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let mut ids = Vec::<i64>::new();
+            let mut units = Vec::new();
+            let mut prices = Vec::new();
+            for row in rows {
+                ids.push(row.get(0));
+                units.push(ratio.units(decimal_value(row.get(1))?)?.to_string());
+                prices.push(ratio.price(decimal_value(row.get(2))?)?.to_string());
             }
-            None => {
-                client
-                    .execute(
-                        "UPDATE lots SET
-                            units_remaining = (units_remaining::NUMERIC * $3::NUMERIC)::TEXT,
-                            cost_per_unit = (cost_per_unit::NUMERIC / $3::NUMERIC)::TEXT
-                         WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0",
-                        &[&entity_id, &account_id, &ratio_str],
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            }
+            client
+                .execute(
+                    "UPDATE lots SET units_remaining = v.units, cost_per_unit = v.price
+                 FROM unnest($1::bigint[], $2::text[], $3::text[]) AS v(id, units, price)
+                 WHERE lots.id = v.id",
+                    &[&ids, &units, &prices],
+                )
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            Ok(())
+        })();
+        if let Err(error) = result.and_then(|_| self.commit_transaction(tx)) {
+            self.rollback_transaction(tx)?;
+            return Err(error);
         }
-
         Ok(())
     }
 

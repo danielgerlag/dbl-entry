@@ -846,9 +846,18 @@ impl StatementExecutor {
             return Err(EvaluationError::DivideByZero);
         }
 
-        let ratio = new_units / old_units;
-        self.storage
-            .split_lots(&context.entity_id, &split.account, ratio, None)?;
+        if new_units <= Decimal::ZERO || old_units <= Decimal::ZERO {
+            return Err(EvaluationError::InvalidArgument(
+                "split quantities must be positive".into(),
+            ));
+        }
+        self.storage.split_lots_by_ratio(
+            &context.entity_id,
+            &split.account,
+            new_units,
+            old_units,
+            None,
+        )?;
 
         Ok(ExecutionResult::new())
     }
