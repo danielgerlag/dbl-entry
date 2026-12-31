@@ -118,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(SqliteStorage::new(&config.storage.sqlite_path)?)
         }
         "postgres" => {
-            tracing::info!(url = %config.storage.postgres_url, "Using PostgreSQL storage backend");
+            tracing::info!("Using PostgreSQL storage backend");
             Arc::new(PostgresStorage::new(&config.storage.postgres_url)?)
         }
         _ => {
@@ -762,15 +762,14 @@ async fn execute_fql_rest(
     let mut context = ExecutionContext::new(eff_date, QueryVariables::new());
     let mut output = String::new();
 
-    for statement in &statements {
-        match exec.execute(&mut context, statement) {
-            Ok(result) => {
-                let s = format_execution_result(&result);
-                if !s.trim().is_empty() {
-                    output.push_str(&s);
-                }
-            }
-            Err(e) => return rest_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e)),
+    let results = match exec.execute_script(&mut context, &statements) {
+        Ok(results) => results,
+        Err(e) => return rest_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    for result in results {
+        let s = format_execution_result(&result);
+        if !s.trim().is_empty() {
+            output.push_str(&s);
         }
     }
 

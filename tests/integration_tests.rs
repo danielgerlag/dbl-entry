@@ -2301,9 +2301,12 @@ fn test_full_investment_workflow() {
 }
 
 fn setup_sqlite() -> (StatementExecutor, ExecutionContext) {
-    use dblentry_sqlite::SqliteStorage;
+    setup_sqlite_at(":memory:")
+}
+
+fn setup_sqlite_at(path: &str) -> (StatementExecutor, ExecutionContext) {
     let storage: Arc<dyn dblentry::storage::StorageBackend> =
-        Arc::new(SqliteStorage::new(":memory:").unwrap());
+        Arc::new(dblentry_sqlite::SqliteStorage::new(path).unwrap());
     let function_registry = FunctionRegistry::new();
     register_functions(&function_registry, &storage);
     let expression_evaluator = Arc::new(ExpressionEvaluator::new(
@@ -2315,6 +2318,133 @@ fn setup_sqlite() -> (StatementExecutor, ExecutionContext) {
     let context = ExecutionContext::new(eff_date, QueryVariables::new());
     (exec, context)
 }
+
+const OPEN_BOOKS: &str = "CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY;";
+const DEPOSIT: &str = "CREATE JOURNAL 2024-01-01, 100, 'Deposit' DEBIT @bank, CREDIT @equity;";
+const BAD_DEPOSIT: &str = "CREATE JOURNAL 2024-01-02, 10, 'Invalid' DEBIT @bank, CREDIT @missing;";
+const CHECK_BANK: &str = "GET balance(@bank, 2024-12-31) AS bank";
+
+fn run_batch(
+    exec: &StatementExecutor,
+    ctx: &mut ExecutionContext,
+    script: &str,
+) -> Vec<dblentry::statement_executor::ExecutionResult> {
+    exec.execute_script(ctx, &lexer::parse(script).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn sqlite_reopen_after_commit_and_rollback() {
+    for (before, write) in [
+        ("", format!("BEGIN; {DEPOSIT} COMMIT;")),
+        (BAD_DEPOSIT, DEPOSIT.to_string()),
+        ("", format!("BEGIN; {DEPOSIT} ROLLBACK; {DEPOSIT}")),
+    ] {
+        let path = std::env::temp_dir().join(format!("dblentry-{}.db", uuid::Uuid::new_v4()));
+        let db = path.to_str().unwrap();
+        {
+            let (exec, mut ctx) = setup_sqlite_at(db);
+            run_batch(&exec, &mut ctx, OPEN_BOOKS);
+            if !before.is_empty() {
+                let err = exec
+                    .execute_script(&mut ctx, &lexer::parse(before).unwrap())
+                    .unwrap_err();
+                assert!(err.to_string().contains("account not found: missing"));
+            }
+            run_batch(&exec, &mut ctx, &write);
+            assert_money(
+                &run_batch(&exec, &mut ctx, CHECK_BANK)[0].variables["bank"],
+                "100",
+                "before reopen",
+            );
+        }
+        let (exec, mut ctx) = setup_sqlite_at(db);
+        let result = run_batch(&exec, &mut ctx, CHECK_BANK);
+        drop(exec);
+        std::fs::remove_file(db).unwrap();
+        assert_money(
+            &result[0].variables["bank"],
+            "100",
+            &format!("reopened after {before} {write}"),
+        );
+    }
+}
+
+backend_test!(
+    batch_transaction_boundaries,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, OPEN_BOOKS);
+        for script in [
+            format!("BEGIN; {DEPOSIT} COMMIT; {BAD_DEPOSIT}"),
+            format!("{DEPOSIT} BEGIN; {BAD_DEPOSIT} COMMIT;"),
+            format!("BEGIN; {DEPOSIT}"),
+            format!("BEGIN; BEGIN; {DEPOSIT} COMMIT; COMMIT;"),
+            format!("{DEPOSIT} COMMIT;"),
+            format!("{DEPOSIT} ROLLBACK;"),
+        ] {
+            assert!(
+                exec.execute_script(ctx, &lexer::parse(&script).unwrap())
+                    .is_err(),
+                "{script}"
+            );
+            assert_eq!(ctx.transaction_id, None);
+            assert_money(
+                &run_batch(exec, ctx, CHECK_BANK)[0].variables["bank"],
+                "0",
+                &script,
+            );
+        }
+        run_batch(
+            exec,
+            ctx,
+            &format!("{DEPOSIT} BEGIN; {DEPOSIT} ROLLBACK; BEGIN; {DEPOSIT} COMMIT;"),
+        );
+        assert_money(
+            &run_batch(exec, ctx, CHECK_BANK)[0].variables["bank"],
+            "200",
+            "only committed deposits",
+        );
+    }
+);
+
+backend_test!(
+    concurrent_scripts_keep_only_committed_deposits,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, OPEN_BOOKS);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let mut context = ctx.clone();
+                let start = &start;
+                scope.spawn(move || {
+                    let statements = lexer::parse(&if i % 2 == 0 {
+                        DEPOSIT.to_owned()
+                    } else {
+                        format!("{DEPOSIT} {BAD_DEPOSIT}")
+                    })
+                    .unwrap();
+                    start.wait();
+                    for _ in 0..5 {
+                        let result = exec.execute_script(&mut context, &statements);
+                        if i % 2 == 0 {
+                            result.unwrap();
+                        } else {
+                            assert!(result
+                                .unwrap_err()
+                                .to_string()
+                                .contains("account not found: missing"));
+                        }
+                    }
+                });
+            }
+        });
+        assert_money(
+            &run_batch(exec, ctx, CHECK_BANK)[0].variables["bank"],
+            "1000",
+            "ten committed deposits",
+        );
+    }
+);
 
 #[test]
 fn test_sqlite_lending_fund_e2e() {
@@ -2491,6 +2621,27 @@ fn postgres_available() -> bool {
 }
 
 #[test]
+#[ignore] // needs a dedicated PostgreSQL database
+fn postgres_tokio_connect_write_read_and_drop() {
+    let conn = pg_connection_string();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        use dblentry::storage::StorageBackend;
+        let storage = dblentry_postgres::PostgresStorage::new(&conn).unwrap();
+        let entity = uuid::Uuid::new_v4().to_string();
+        let tx = storage.begin_transaction().unwrap();
+        storage.create_entity(&entity).unwrap();
+        assert!(storage.entity_exists(&entity));
+        storage.rollback_transaction(tx).unwrap();
+        assert!(!storage.entity_exists(&entity));
+    });
+}
+
+#[test]
 #[ignore] // requires running PostgreSQL; run with: cargo test -- --ignored
 fn test_postgres_lending_fund_e2e() {
     if !postgres_available() {
@@ -2606,7 +2757,12 @@ fn test_postgres_implicit_transaction_rollback() {
     .unwrap();
 
     let result = exec.execute_script(&mut ctx, &statements);
-    assert!(result.is_err(), "Script should fail on missing account");
+    assert!(
+        matches!(result, Err(dblentry::evaluator::EvaluationError::StorageError(
+        dblentry::storage::StorageError::AccountNotFound(ref account)
+    )) if account == "nonexistent"),
+        "{result:?}"
+    );
 
     let results = execute_script(
         &exec,

@@ -85,6 +85,27 @@ pub struct StatementExecutor {
     storage: Arc<dyn StorageBackend>,
 }
 
+// The outer transaction belongs to the entire request. Only explicit FQL
+// boundaries change context.transaction_id. Unwind them in reverse order on error.
+struct ScriptTransaction<'a> {
+    storage: &'a dyn StorageBackend,
+    outer: Option<TransactionId>,
+    context: ExecutionContext,
+}
+
+impl Drop for ScriptTransaction<'_> {
+    fn drop(&mut self) {
+        for id in [self.context.transaction_id, self.outer]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(error) = self.storage.rollback_transaction(id) {
+                tracing::error!(id, %error, "Failed to roll back script");
+            }
+        }
+    }
+}
+
 impl StatementExecutor {
     pub fn new(
         expression_evaluator: Arc<ExpressionEvaluator>,
@@ -135,58 +156,59 @@ impl StatementExecutor {
                 ExecutionResult::new()
             }
             Statement::Begin => {
-                let tx_id = self.storage.begin_transaction()?;
-                context.transaction_id = Some(tx_id);
+                if context.transaction_id.is_some() {
+                    return Err(EvaluationError::General(
+                        "nested BEGIN is not supported".into(),
+                    ));
+                }
+                context.transaction_id = Some(self.storage.begin_transaction()?);
                 ExecutionResult::new()
             }
-            Statement::Commit => {
-                if let Some(tx_id) = context.transaction_id.take() {
-                    self.storage.commit_transaction(tx_id)?;
+            Statement::Commit | Statement::Rollback => {
+                let id = context
+                    .transaction_id
+                    .ok_or(crate::storage::StorageError::NoActiveTransaction)?;
+                if matches!(statement, Statement::Commit) {
+                    self.storage.commit_transaction(id)?;
+                } else {
+                    self.storage.rollback_transaction(id)?;
                 }
-                ExecutionResult::new()
-            }
-            Statement::Rollback => {
-                if let Some(tx_id) = context.transaction_id.take() {
-                    self.storage.rollback_transaction(tx_id)?;
-                }
+                context.transaction_id = None;
                 ExecutionResult::new()
             }
         })
     }
 
-    /// Execute a batch of statements within an implicit transaction.
-    /// On any error, the entire batch is rolled back.
+    /// Execute a batch atomically. Explicit transactions are scoped to the batch.
     pub fn execute_script(
         &self,
         context: &mut ExecutionContext,
         statements: &[Statement],
     ) -> Result<Vec<ExecutionResult>, EvaluationError> {
-        let tx_id = self.storage.begin_transaction()?;
-        context.transaction_id = Some(tx_id);
-
-        let mut results = Vec::new();
+        if context.transaction_id.is_some() {
+            return Err(EvaluationError::General(
+                "script requires a fresh transaction".into(),
+            ));
+        }
+        let _session = self.storage.session_lock().lock();
+        let outer = self.storage.begin_transaction()?;
+        let mut script = ScriptTransaction {
+            storage: self.storage.as_ref(),
+            outer: Some(outer),
+            context: context.clone(),
+        };
+        let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            match self.execute(context, statement) {
-                Ok(result) => results.push(result),
-                Err(e) => {
-                    // If explicit transaction commands changed the tx_id, use whatever is current
-                    if let Some(active_tx) = context.transaction_id.take() {
-                        let _ = self.storage.rollback_transaction(active_tx);
-                    } else {
-                        // The implicit transaction may have been committed/replaced by explicit tx commands
-                        // Try to rollback the original implicit tx
-                        let _ = self.storage.rollback_transaction(tx_id);
-                    }
-                    return Err(e);
-                }
-            }
+            results.push(self.execute(&mut script.context, statement)?);
         }
-
-        // Commit the implicit transaction if still active
-        if let Some(active_tx) = context.transaction_id.take() {
-            self.storage.commit_transaction(active_tx)?;
+        if script.context.transaction_id.is_some() {
+            return Err(EvaluationError::General(
+                "BEGIN requires COMMIT or ROLLBACK".into(),
+            ));
         }
-
+        self.storage.commit_transaction(outer)?;
+        script.outer = None;
+        std::mem::swap(context, &mut script.context);
         Ok(results)
     }
 
