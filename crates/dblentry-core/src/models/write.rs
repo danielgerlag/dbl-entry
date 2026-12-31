@@ -14,6 +14,44 @@ pub struct CreateJournalCommand {
     pub dimensions: BTreeMap<Arc<str>, Arc<DataValue>>,
 }
 
+impl CreateJournalCommand {
+    /// Check resolved amounts, including implicit amounts, unit prices and generated postings.
+    pub fn validate_balance(&self) -> Result<(), crate::StorageError> {
+        use crate::StorageError::UnbalancedJournal;
+        let (mut debits, mut credits) = (Decimal::ZERO, Decimal::ZERO);
+        let (mut has_debit, mut has_credit) = (false, false);
+        for entry in &self.ledger_entries {
+            let (total, amount) = match entry {
+                LedgerEntryCommand::Debit { amount, .. } => {
+                    has_debit = true;
+                    (&mut debits, *amount)
+                }
+                LedgerEntryCommand::Credit { amount, .. } => {
+                    has_credit = true;
+                    (&mut credits, *amount)
+                }
+            };
+            // Decimal can reduce scale to fit a sum. Never round away an imbalance.
+            let scale = total.scale().max(amount.scale());
+            *total = total
+                .checked_add(amount)
+                .filter(|sum| sum.scale() == scale)
+                .ok_or_else(|| UnbalancedJournal("total exceeds decimal precision".into()))?;
+        }
+        if !has_debit || !has_credit {
+            return Err(UnbalancedJournal(
+                "both a debit and a credit are required".into(),
+            ));
+        }
+        if debits != credits {
+            return Err(UnbalancedJournal(format!(
+                "total debits ({debits}) != total credits ({credits})"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LedgerEntryCommand {
     Debit {

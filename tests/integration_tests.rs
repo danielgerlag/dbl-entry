@@ -4763,8 +4763,31 @@ backend_test!(
 );
 
 // --- Unbalanced journal detection ---
-// KNOWN BUG: Journals with explicit per-operation amounts don't validate debit/credit balance.
-// These tests document the bug — they will pass once fixed.
+backend_test!(
+    validate_resolved_journal_entries,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        execute_script(exec, ctx, "CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY; CREATE ACCOUNT @tax LIABILITY");
+        for script in [
+            "CREATE JOURNAL 2024-01-01, 100, 'Empty'",
+            "CREATE JOURNAL 2024-01-01, 100, 'Missing credit' DEBIT @bank",
+            "CREATE JOURNAL 2024-01-01, 100, 'Missing debit' CREDIT @equity",
+            "CREATE JOURNAL 2024-01-01, 100, 'Mixed' DEBIT @bank, CREDIT @equity 75",
+            "CREATE JOURNAL 2024-01-01, 100, 'Extra credit' DEBIT @bank, CREDIT @equity, CREDIT @tax",
+            "CREATE JOURNAL 2024-01-01, 100, 'Units' DEBIT @bank 2 UNITS AT 40, CREDIT @equity",
+            "DISTRIBUTE 100 FROM 2024-01-01 TO 2024-01-31 PERIOD MONTHLY DESCRIPTION 'Bad' DEBIT @bank, CREDIT @equity 75",
+        ] {
+            let stmt = lexer::parse(script).unwrap();
+            let error = exec.execute(ctx, &stmt[0]).unwrap_err();
+            assert!(error.to_string().contains("unbalanced journal"), "{script}: {error}");
+        }
+        let result = execute_script(exec, ctx, "
+            CREATE JOURNAL 2024-01-01, 100, 'Split' DEBIT @bank, CREDIT @equity 75, CREDIT @tax 25;
+            GET balance(@bank, 2024-01-31) AS bank, balance(@equity, 2024-01-31) AS equity, balance(@tax, 2024-01-31) AS tax");
+        for (key, expected) in [("bank", 100), ("equity", 75), ("tax", 25)] {
+            assert_eq!(result[1].variables[key], DataValue::Money(expected.into()));
+        }
+    }
+);
 
 #[test]
 fn test_unbalanced_journal_explicit_amounts_rejected() {
