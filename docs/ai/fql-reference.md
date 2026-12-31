@@ -246,7 +246,7 @@ ACCRUE @account FROM start_date TO end_date
   CREDIT @target_credit;
 ```
 
-Calculates interest accrual on per-dimension balances and creates journal entries.
+Interest includes balances carried into the period and applies each day’s activity before calculating that day’s interest. Each exact dimension value accrues separately, so a posting under `Acme/West` is counted once even when `Acme` also has a balance. Only nonzero amounts after rounding create journals.
 
 - Without `COMPOUND`: `daily = balance × rate`
 - `COMPOUND DAILY`: `daily = balance × rate / 365`

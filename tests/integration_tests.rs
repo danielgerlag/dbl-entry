@@ -5278,3 +5278,25 @@ backend_test!(
         );
     }
 );
+
+backend_test!(
+    accrue_applies_movements_on_their_posting_dates,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let results = execute_script(exec, ctx, "
+        CREATE ACCOUNT @loans ASSET;
+        CREATE ACCOUNT @cash ASSET;
+        CREATE ACCOUNT @interest INCOME;
+        CREATE RATE prime;
+        SET RATE prime 0.10 2023-01-01;
+        CREATE JOURNAL 2023-01-01, 7300, 'Carried' FOR Customer='Borrower' DEBIT @loans, CREDIT @cash;
+        CREATE JOURNAL 2023-02-02, 3650, 'Repay' FOR Customer='Borrower' DEBIT @cash, CREDIT @loans;
+        CREATE JOURNAL 2023-02-02, 3650, 'Draw' FOR Customer='New' DEBIT @loans, CREDIT @cash;
+        ACCRUE @loans FROM 2023-02-01 TO 2023-02-02 WITH RATE prime COMPOUND DAILY BY Customer
+          INTO JOURNAL 2023-02-03, 'Interest' DEBIT @loans, CREDIT @interest;
+        GET balance(@interest, 2023-02-03, Customer='Borrower') AS carried,
+            balance(@interest, 2023-02-03, Customer='New') AS opened");
+        let result = &results.last().unwrap().variables;
+        assert_money(&result["carried"], "3", "two days with a partial repayment");
+        assert_money(&result["opened"], "1", "only one day after draw");
+    }
+);

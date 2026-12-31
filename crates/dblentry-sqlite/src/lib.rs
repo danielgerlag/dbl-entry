@@ -771,6 +771,7 @@ impl StorageBackend for SqliteStorage {
         from: Date,
         to: Date,
     ) -> Result<AccrualMovements, StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(

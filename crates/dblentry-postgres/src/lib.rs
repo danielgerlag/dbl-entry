@@ -751,6 +751,7 @@ impl StorageBackend for PostgresStorage {
         from: Date,
         to: Date,
     ) -> Result<AccrualMovements, StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let rows = client.query(
             "SELECT led.dimension_value, greatest(le.date, $4::text), SUM(le.amount::numeric)::text

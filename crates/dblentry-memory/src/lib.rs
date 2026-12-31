@@ -311,6 +311,7 @@ impl StorageBackend for InMemoryStorage {
         from: Date,
         to: Date,
     ) -> Result<AccrualMovements, StorageError> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
             .get(entity_id)
