@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use rusqlite::{params, Connection};
 use rust_decimal::Decimal;
 use time::{Date, Month, OffsetDateTime};
@@ -18,6 +19,40 @@ use dblentry_core::{
     LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError,
     TransactionId,
 };
+
+// SQLite's SUM coerces decimal text to binary floating point. Keep the
+// accumulator and the value returned to the caller in decimal form.
+struct DecimalSum;
+
+fn decimal_value(value: &str) -> Result<Decimal, StorageError> {
+    Decimal::from_str_exact(value).map_err(|e| StorageError::DatabaseError(e.to_string()))
+}
+
+fn add_amount(balance: Decimal, amount: Decimal) -> Result<Decimal, StorageError> {
+    balance
+        .checked_add(amount)
+        .filter(|sum| {
+            sum.checked_sub(balance) == Some(amount) && sum.checked_sub(amount) == Some(balance)
+        })
+        .ok_or_else(|| StorageError::DatabaseError("balance exceeds decimal precision".into()))
+}
+
+impl Aggregate<Decimal, String> for DecimalSum {
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<Decimal> {
+        Ok(Decimal::ZERO)
+    }
+
+    fn step(&self, ctx: &mut Context<'_>, sum: &mut Decimal) -> rusqlite::Result<()> {
+        *sum = decimal_value(&ctx.get::<String>(0)?)
+            .and_then(|amount| add_amount(*sum, amount))
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        Ok(())
+    }
+
+    fn finalize(&self, _: &mut Context<'_>, sum: Option<Decimal>) -> rusqlite::Result<String> {
+        Ok(sum.unwrap_or_default().to_string())
+    }
+}
 
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
@@ -33,6 +68,9 @@ impl SqliteStorage {
             Connection::open(path)
         }
         .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+
+        conn.create_aggregate_function("decimal_sum", 1, FunctionFlags::SQLITE_UTF8, DecimalSum)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
@@ -515,7 +553,7 @@ impl StorageBackend for SqliteStorage {
             Some((dim_key, dim_val)) => {
                 let dim_val_str = data_value_to_str(dim_val);
                 let mut stmt = conn.prepare(
-                    "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                    "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3
@@ -534,12 +572,12 @@ impl StorageBackend for SqliteStorage {
                         |row| row.get(0),
                     )
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
+                decimal_value(&val)?
             }
             None => {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                        "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3",
                     )
@@ -547,7 +585,7 @@ impl StorageBackend for SqliteStorage {
                 let val: String = stmt
                     .query_row(params![entity_id, account_id, date_str], |row| row.get(0))
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
+                decimal_value(&val)?
             }
         };
 
@@ -600,7 +638,7 @@ impl StorageBackend for SqliteStorage {
             Some((dim_key, dim_val)) => {
                 let dim_val_str = data_value_to_str(dim_val);
                 let val: String = conn.query_row(
-                    "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                    "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3
@@ -608,19 +646,19 @@ impl StorageBackend for SqliteStorage {
                     params![entity_id, account_id, date_to_str(balance_date), dim_key.as_ref(), dim_val_str, escape_like(&dim_val_str)],
                     |row| row.get(0),
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
+                decimal_value(&val)?
             }
             None => {
                 let val: String = conn
                     .query_row(
-                        "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                        "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3",
                         params![entity_id, account_id, date_to_str(balance_date)],
                         |row| row.get(0),
                     )
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
+                decimal_value(&val)?
             }
         };
 
@@ -683,8 +721,8 @@ impl StorageBackend for SqliteStorage {
 
         let mut result = Vec::new();
         for (jid_str, date_str_row, desc, amt_str) in rows {
-            let amount = Decimal::from_str(&amt_str).unwrap_or(Decimal::ZERO);
-            opening_balance += amount;
+            let amount = decimal_value(&amt_str)?;
+            opening_balance = add_amount(opening_balance, amount)?;
             let journal_id = Uuid::parse_str(&jid_str).map(|u| u.as_u128()).unwrap_or(0);
             result.push(StatementTxn {
                 journal_id,

@@ -502,13 +502,35 @@ impl StatementExecutor {
 
         eval_ctx.set_effective_date(effective_date);
 
+        if end_date < start_date {
+            return Err(EvaluationError::General(
+                "ACCRUE: end date must be on or after start date".into(),
+            ));
+        }
+        // Opening balances can belong to borrowers with no activity in this period.
         let dimension_values = self.storage.get_dimension_values(
             &context.entity_id,
             &accrue.account_id,
             accrue.by_dimension.clone(),
-            start_date,
+            Date::MIN,
             end_date,
         )?;
+
+        // A prefix balance includes all its descendants. Subtract each subtree
+        // from its nearest known parent so every posting earns interest once.
+        let dimensions: Vec<_> = dimension_values
+            .iter()
+            .map(|value| {
+                let parent = if let DataValue::String(path) = value.as_ref() {
+                    path.rmatch_indices('/').find_map(|(i, _)| {
+                        dimension_values.get(&DataValue::String(Arc::from(&path[..i])))
+                    })
+                } else {
+                    None
+                };
+                (value, parent)
+            })
+            .collect();
         let mut amounts = HashMap::new();
 
         let mut dt = start_date;
@@ -517,22 +539,24 @@ impl StatementExecutor {
                 .storage
                 .get_rate(&context.entity_id, &accrue.rate_id, dt)?;
 
-            for dimension_value in &dimension_values {
-                let dim = (accrue.by_dimension.clone(), dimension_value.clone());
-                let open = self.storage.get_balance(
+            let mut balances = HashMap::new();
+            for &(value, parent) in &dimensions {
+                let dim = (accrue.by_dimension.clone(), value.clone());
+                let balance = self.storage.get_balance(
                     &context.entity_id,
                     &accrue.account_id,
                     dt,
                     Some(&dim),
                 )?;
-
-                let accural = match amounts.get(dimension_value) {
-                    Some(pv) => *pv,
-                    None => Decimal::ZERO,
-                };
-                let delta = calc_daily_accural_amount(rate, open + accural, &accrue.compounding);
-
-                amounts.insert(dimension_value.clone(), accural + delta);
+                *balances.entry(value).or_insert(Decimal::ZERO) += balance;
+                if let Some(parent) = parent {
+                    *balances.entry(parent).or_insert(Decimal::ZERO) -= balance;
+                }
+            }
+            for (value, balance) in balances {
+                let accrued = amounts.entry(value.clone()).or_insert(Decimal::ZERO);
+                *accrued +=
+                    calc_daily_accural_amount(rate, balance + *accrued, &accrue.compounding);
             }
 
             dt = match dt.next_day() {
@@ -543,6 +567,9 @@ impl StatementExecutor {
 
         for (dimension_value, amount) in amounts {
             let amount = amount.round_dp(2);
+            if amount.is_zero() {
+                continue;
+            }
             let dimensions = {
                 let mut dimensions = BTreeMap::new();
                 dimensions.insert(accrue.by_dimension.clone(), dimension_value);
