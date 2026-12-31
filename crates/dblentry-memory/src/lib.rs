@@ -1,3 +1,4 @@
+use dblentry_core::transactions::SessionLock;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Bound,
@@ -46,6 +47,7 @@ struct Snapshot {
 }
 
 pub struct InMemoryStorage {
+    session: SessionLock,
     entities: RwLock<BTreeMap<Arc<str>, EntityData>>,
     sequence_counter: AtomicU64,
     tx_counter: AtomicU64,
@@ -63,6 +65,7 @@ impl InMemoryStorage {
         let mut entities = BTreeMap::new();
         entities.insert(Arc::from(DEFAULT_ENTITY), EntityData::new());
         Self {
+            session: SessionLock::default(),
             entities: RwLock::new(entities),
             sequence_counter: AtomicU64::new(1),
             tx_counter: AtomicU64::new(1),
@@ -76,7 +79,12 @@ impl InMemoryStorage {
 }
 
 impl StorageBackend for InMemoryStorage {
+    fn session_lock(&self) -> &SessionLock {
+        &self.session
+    }
+
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let key: Arc<str> = Arc::from(entity_id);
         if entities.contains_key(&key) {
@@ -87,10 +95,12 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn list_entities(&self) -> Vec<Arc<str>> {
+        let _session = self.session.lock();
         self.entities.read().unwrap().keys().cloned().collect()
     }
 
     fn entity_exists(&self, entity_id: &str) -> bool {
+        let _session = self.session.lock();
         self.entities.read().unwrap().contains_key(entity_id)
     }
 
@@ -99,6 +109,7 @@ impl StorageBackend for InMemoryStorage {
         entity_id: &str,
         account: &AccountExpression,
     ) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let entity = entities
             .get_mut(entity_id)
@@ -122,6 +133,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn create_rate(&self, entity_id: &str, rate: &CreateRateCommand) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let entity = entities
             .get_mut(entity_id)
@@ -131,6 +143,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let entity = entities
             .get_mut(entity_id)
@@ -144,6 +157,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
             .get(entity_id)
@@ -160,6 +174,7 @@ impl StorageBackend for InMemoryStorage {
         entity_id: &str,
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         command.validate_balance()?;
         let jid = Uuid::new_v4().as_u128();
         let seq = self.next_sequence();
@@ -240,6 +255,7 @@ impl StorageBackend for InMemoryStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
             .get(entity_id)
@@ -259,6 +275,7 @@ impl StorageBackend for InMemoryStorage {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
             .get(entity_id)
@@ -293,6 +310,7 @@ impl StorageBackend for InMemoryStorage {
         from: Date,
         to: Date,
     ) -> Result<HashSet<Arc<DataValue>>, StorageError> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
             .get(entity_id)
@@ -305,6 +323,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         match entities.get(entity_id) {
             Some(entity) => entity
@@ -317,6 +336,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         match entities.get(entity_id) {
             Some(entity) => entity.rates.keys().cloned().collect(),
@@ -325,6 +345,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
+        let _session = self.session.lock();
         let tx_id = self.tx_counter.fetch_add(1, Ordering::SeqCst);
         let snapshot = Snapshot {
             entities: self.entities.read().unwrap().clone(),
@@ -336,6 +357,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         self.snapshots
             .write()
             .unwrap()
@@ -346,6 +368,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let snapshot = self
             .snapshots
             .write()
@@ -365,6 +388,7 @@ impl StorageBackend for InMemoryStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Vec<LotItem>, StorageError> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
             .get(entity_id)
@@ -384,6 +408,7 @@ impl StorageBackend for InMemoryStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
             .get(entity_id)
@@ -405,6 +430,7 @@ impl StorageBackend for InMemoryStorage {
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let entity = entities
             .get_mut(entity_id)
@@ -428,6 +454,7 @@ impl StorageBackend for InMemoryStorage {
         new_per_old: Decimal,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let entity = entities
             .get_mut(entity_id)
@@ -440,6 +467,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         entities
             .get(entity_id)
@@ -447,6 +475,7 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {
+        let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         entities
             .get(entity_id)

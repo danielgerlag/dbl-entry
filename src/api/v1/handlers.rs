@@ -113,7 +113,7 @@ pub async fn fql_handler_v1(
     let eff_date = time::OffsetDateTime::now_utc().date();
     let mut context = ExecutionContext::new(eff_date, QueryVariables::new());
 
-    match exec.execute_script(&mut context, &statements) {
+    match exec.execute_script_async(&mut context, statements).await {
         Ok(script_results) => {
             let duration = start.elapsed();
             histogram!("fql_request_duration_seconds", duration.as_secs_f64());
@@ -278,7 +278,7 @@ pub async fn batch_fql_handler(
             );
         }
 
-        match exec.execute_script(&mut context, &all_stmts) {
+        match exec.execute_script_async(&mut context, all_stmts).await {
             Ok(script_results) => {
                 let mut result_idx = 0;
                 for (id, _, count) in &stmt_boundaries {
@@ -332,7 +332,7 @@ pub async fn batch_fql_handler(
                 Ok(stmts) => {
                     let mut entry_context =
                         ExecutionContext::new(eff_date, context.variables.clone());
-                    match exec.execute_script(&mut entry_context, &stmts) {
+                    match exec.execute_script_async(&mut entry_context, stmts).await {
                         Ok(script_results) => {
                             let mut entry_data = Vec::new();
                             let mut entry_journals = 0;

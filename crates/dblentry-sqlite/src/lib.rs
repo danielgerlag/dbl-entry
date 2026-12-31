@@ -1,11 +1,9 @@
+use dblentry_core::transactions::{SessionLock, SqlTransactions};
 use std::{
     collections::{BTreeMap, HashSet},
     ops::Bound,
     str::FromStr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
 use rusqlite::{params, Connection};
@@ -20,9 +18,9 @@ use dblentry_core::{
 };
 
 pub struct SqliteStorage {
+    session: SessionLock,
     conn: Mutex<Connection>,
-    tx_counter: AtomicU64,
-    active_tx: Mutex<Option<TransactionId>>,
+    transactions: Mutex<SqlTransactions>,
 }
 
 impl SqliteStorage {
@@ -38,12 +36,21 @@ impl SqliteStorage {
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         let storage = Self {
+            session: SessionLock::default(),
             conn: Mutex::new(conn),
-            tx_counter: AtomicU64::new(1),
-            active_tx: Mutex::new(None),
+            transactions: Mutex::default(),
         };
         storage.init_schema()?;
         Ok(storage)
+    }
+
+    fn execute_boundary(&self, sql: &str) -> Result<(), StorageError> {
+        tracing::debug!(sql, "Executing transaction boundary");
+        self.conn
+            .lock()
+            .unwrap()
+            .execute_batch(sql)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))
     }
 
     fn init_schema(&self) -> Result<(), StorageError> {
@@ -232,7 +239,12 @@ fn data_value_to_str(dv: &DataValue) -> String {
 }
 
 impl StorageBackend for SqliteStorage {
+    fn session_lock(&self) -> &SessionLock {
+        &self.session
+    }
+
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO entities (id) VALUES (?1)",
@@ -243,6 +255,7 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn list_entities(&self) -> Vec<Arc<str>> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT id FROM entities ORDER BY id").unwrap();
         let rows = stmt
@@ -255,6 +268,7 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn entity_exists(&self, entity_id: &str) -> bool {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let count: i64 = conn
             .query_row(
@@ -271,6 +285,7 @@ impl StorageBackend for SqliteStorage {
         entity_id: &str,
         account: &AccountExpression,
     ) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let unit_rate_id = account.unit_rate_id.as_ref().map(|s| s.to_string());
         let rows = conn.execute(
@@ -285,10 +300,12 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn create_rate(&self, _entity_id: &str, _rate: &CreateRateCommand) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         Ok(())
     }
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO rates (id, date, value, entity_id) VALUES (?1, ?2, ?3, ?4)",
@@ -304,6 +321,7 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let result: Result<String, _> = conn.query_row(
             "SELECT value FROM rates WHERE entity_id = ?1 AND id = ?2 AND date <= ?3 ORDER BY date DESC LIMIT 1",
@@ -323,6 +341,7 @@ impl StorageBackend for SqliteStorage {
         entity_id: &str,
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         command.validate_balance()?;
         let conn = self.conn.lock().unwrap();
         let jid = Uuid::new_v4().to_string();
@@ -496,6 +515,7 @@ impl StorageBackend for SqliteStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
 
         // Verify account exists
@@ -563,6 +583,7 @@ impl StorageBackend for SqliteStorage {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
 
         // Verify account exists
@@ -707,6 +728,7 @@ impl StorageBackend for SqliteStorage {
         from: Date,
         to: Date,
     ) -> Result<HashSet<Arc<DataValue>>, StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
 
         let mut stmt = conn
@@ -741,6 +763,7 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT id, account_type FROM accounts WHERE entity_id = ?1 ORDER BY id")
@@ -761,6 +784,7 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT DISTINCT id FROM rates WHERE entity_id = ?1 ORDER BY id")
@@ -776,39 +800,27 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch("SAVEPOINT dblentry_tx")
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        let tx_id = self.tx_counter.fetch_add(1, Ordering::SeqCst);
-        *self.active_tx.lock().unwrap() = Some(tx_id);
-        tracing::debug!(tx_id, "SQLite transaction started");
-        Ok(tx_id)
+        let _session = self.session.lock();
+        self.transactions
+            .lock()
+            .unwrap()
+            .begin(|sql| self.execute_boundary(sql))
     }
 
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        let mut active = self.active_tx.lock().unwrap();
-        if *active != Some(tx_id) {
-            return Err(StorageError::NoActiveTransaction);
-        }
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch("RELEASE SAVEPOINT dblentry_tx")
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        *active = None;
-        tracing::debug!(tx_id, "SQLite transaction committed");
-        Ok(())
+        let _session = self.session.lock();
+        self.transactions
+            .lock()
+            .unwrap()
+            .finish(tx_id, true, |sql| self.execute_boundary(sql))
     }
 
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        let mut active = self.active_tx.lock().unwrap();
-        if *active != Some(tx_id) {
-            return Err(StorageError::NoActiveTransaction);
-        }
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch("ROLLBACK TO SAVEPOINT dblentry_tx")
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        *active = None;
-        tracing::debug!(tx_id, "SQLite transaction rolled back");
-        Ok(())
+        let _session = self.session.lock();
+        self.transactions
+            .lock()
+            .unwrap()
+            .finish(tx_id, false, |sql| self.execute_boundary(sql))
     }
 
     fn get_lots(
@@ -817,6 +829,7 @@ impl StorageBackend for SqliteStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Vec<LotItem>, StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
 
         let lot_rows: Vec<(i64, String, String, String)> = match dimension {
@@ -910,6 +923,7 @@ impl StorageBackend for SqliteStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
 
         let total_str: String = match dimension {
@@ -949,6 +963,7 @@ impl StorageBackend for SqliteStorage {
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
 
         let order = match method {
@@ -1111,6 +1126,7 @@ impl StorageBackend for SqliteStorage {
         new_per_old: Decimal,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
 
         match dimension {
@@ -1144,6 +1160,7 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let result: Result<Option<String>, _> = conn.query_row(
             "SELECT unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
@@ -1157,6 +1174,7 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {
+        let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let result: Result<bool, _> = conn.query_row(
             "SELECT unit_rate_id IS NOT NULL FROM accounts WHERE entity_id = ?1 AND id = ?2",

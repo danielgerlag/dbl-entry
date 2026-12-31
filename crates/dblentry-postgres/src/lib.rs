@@ -1,14 +1,13 @@
+use dblentry_core::transactions::{SessionLock, SqlTransactions};
 use std::{
     collections::{BTreeMap, HashSet},
     ops::Bound,
     str::FromStr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
-use postgres::{Client, NoTls};
+mod client;
+use client::Client;
 use rust_decimal::Decimal;
 use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
@@ -20,24 +19,33 @@ use dblentry_core::{
 };
 
 pub struct PostgresStorage {
+    session: SessionLock,
     client: Mutex<Client>,
-    tx_counter: AtomicU64,
-    active_tx: Mutex<Option<TransactionId>>,
+    transactions: Mutex<SqlTransactions>,
 }
 
 impl PostgresStorage {
     pub fn new(connection_string: &str) -> Result<Self, StorageError> {
-        let client = Client::connect(connection_string, NoTls).map_err(|e| {
+        let client = Client::connect(connection_string).map_err(|e| {
             StorageError::DatabaseError(format!("PostgreSQL connection failed: {}", e))
         })?;
 
         let storage = Self {
+            session: SessionLock::default(),
             client: Mutex::new(client),
-            tx_counter: AtomicU64::new(1),
-            active_tx: Mutex::new(None),
+            transactions: Mutex::default(),
         };
         storage.init_schema()?;
         Ok(storage)
+    }
+
+    fn execute_boundary(&self, sql: &str) -> Result<(), StorageError> {
+        tracing::debug!(sql, "Executing transaction boundary");
+        self.client
+            .lock()
+            .unwrap()
+            .batch_execute(sql)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))
     }
 
     fn init_schema(&self) -> Result<(), StorageError> {
@@ -227,7 +235,12 @@ fn data_value_to_str(dv: &DataValue) -> String {
 }
 
 impl StorageBackend for PostgresStorage {
+    fn session_lock(&self) -> &SessionLock {
+        &self.session
+    }
+
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         client
             .execute(
@@ -239,6 +252,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_entities(&self) -> Vec<Arc<str>> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let rows = client
             .query("SELECT id FROM entities ORDER BY id", &[])
@@ -252,6 +266,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn entity_exists(&self, entity_id: &str) -> bool {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let result = client.query_one(
             "SELECT COUNT(*) > 0 FROM entities WHERE id = $1",
@@ -268,6 +283,7 @@ impl StorageBackend for PostgresStorage {
         entity_id: &str,
         account: &AccountExpression,
     ) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let unit_rate_id_opt = account.unit_rate_id.as_ref().map(|r| r.as_ref());
         let rows = client
@@ -284,11 +300,13 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn create_rate(&self, _entity_id: &str, _rate: &CreateRateCommand) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         // Rate creation is a no-op; rates are stored via set_rate
         Ok(())
     }
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let date_str = date_to_str(command.date);
         let val_str = command.rate.to_string();
@@ -303,6 +321,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let date_str = date_to_str(date);
         let result = client.query_opt(
@@ -325,6 +344,7 @@ impl StorageBackend for PostgresStorage {
         entity_id: &str,
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         command.validate_balance()?;
         let mut client = self.client.lock().unwrap();
         let jid = Uuid::new_v4().to_string();
@@ -529,6 +549,7 @@ impl StorageBackend for PostgresStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
 
         // Verify account exists
@@ -587,6 +608,7 @@ impl StorageBackend for PostgresStorage {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
 
         // Verify account exists
@@ -728,6 +750,7 @@ impl StorageBackend for PostgresStorage {
         from: Date,
         to: Date,
     ) -> Result<HashSet<Arc<DataValue>>, StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
 
         let rows = client
@@ -756,6 +779,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let rows = client
             .query(
@@ -774,6 +798,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let rows = client
             .query(
@@ -791,42 +816,27 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
-        let mut client = self.client.lock().unwrap();
-        client
-            .batch_execute("SAVEPOINT dblentry_tx")
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        let tx_id = self.tx_counter.fetch_add(1, Ordering::SeqCst);
-        *self.active_tx.lock().unwrap() = Some(tx_id);
-        tracing::debug!(tx_id, "PostgreSQL transaction started");
-        Ok(tx_id)
+        let _session = self.session.lock();
+        self.transactions
+            .lock()
+            .unwrap()
+            .begin(|sql| self.execute_boundary(sql))
     }
 
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        let mut active = self.active_tx.lock().unwrap();
-        if *active != Some(tx_id) {
-            return Err(StorageError::NoActiveTransaction);
-        }
-        let mut client = self.client.lock().unwrap();
-        client
-            .batch_execute("RELEASE SAVEPOINT dblentry_tx")
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        *active = None;
-        tracing::debug!(tx_id, "PostgreSQL transaction committed");
-        Ok(())
+        let _session = self.session.lock();
+        self.transactions
+            .lock()
+            .unwrap()
+            .finish(tx_id, true, |sql| self.execute_boundary(sql))
     }
 
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        let mut active = self.active_tx.lock().unwrap();
-        if *active != Some(tx_id) {
-            return Err(StorageError::NoActiveTransaction);
-        }
-        let mut client = self.client.lock().unwrap();
-        client
-            .batch_execute("ROLLBACK TO SAVEPOINT dblentry_tx")
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        *active = None;
-        tracing::debug!(tx_id, "PostgreSQL transaction rolled back");
-        Ok(())
+        let _session = self.session.lock();
+        self.transactions
+            .lock()
+            .unwrap()
+            .finish(tx_id, false, |sql| self.execute_boundary(sql))
     }
 
     fn get_lots(
@@ -835,6 +845,7 @@ impl StorageBackend for PostgresStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Vec<LotItem>, StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
 
         let lot_rows: Vec<(i64, String, String, String)> = match dimension {
@@ -915,6 +926,7 @@ impl StorageBackend for PostgresStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
 
         let total_str: String = match dimension {
@@ -959,6 +971,7 @@ impl StorageBackend for PostgresStorage {
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) -> Result<Decimal, StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
 
         let order = match method {
@@ -1118,6 +1131,7 @@ impl StorageBackend for PostgresStorage {
         new_per_old: Decimal,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let ratio_str = new_per_old.to_string();
 
@@ -1157,6 +1171,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let result = client.query_opt(
             "SELECT unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
@@ -1172,6 +1187,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {
+        let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
         let result = client.query_opt(
             "SELECT unit_rate_id IS NOT NULL FROM accounts WHERE entity_id = $1 AND id = $2",
