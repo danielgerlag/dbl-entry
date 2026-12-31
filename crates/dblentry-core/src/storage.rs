@@ -28,6 +28,8 @@ pub enum StorageError {
     AccountNotFound(String),
     #[error("rate not found: {0}")]
     RateNotFound(String),
+    #[error("unbalanced journal: {0}")]
+    UnbalancedJournal(String),
     #[error("no active transaction")]
     NoActiveTransaction,
     #[error("entity not found: {0}")]
@@ -62,6 +64,7 @@ pub trait StorageBackend: Send + Sync {
     fn create_rate(&self, entity_id: &str, rate: &CreateRateCommand) -> Result<(), StorageError>;
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError>;
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError>;
+    /// Call `command.validate_balance()` before mutating any stored state.
     fn create_journal(
         &self,
         entity_id: &str,

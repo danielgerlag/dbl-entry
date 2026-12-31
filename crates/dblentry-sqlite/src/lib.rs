@@ -342,6 +342,7 @@ impl StorageBackend for SqliteStorage {
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
         let _session = self.session.lock();
+        command.validate_balance()?;
         let conn = self.conn.lock().unwrap();
         let jid = Uuid::new_v4().to_string();
         let seq = Self::next_sequence(&conn)?;
