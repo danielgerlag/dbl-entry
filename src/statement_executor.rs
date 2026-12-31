@@ -522,37 +522,39 @@ impl StatementExecutor {
 
         eval_ctx.set_effective_date(effective_date);
 
-        let dimension_values = self.storage.get_dimension_values(
+        if end_date < start_date {
+            return Err(EvaluationError::General(
+                "ACCRUE: end date must be on or after start date".into(),
+            ));
+        }
+        // Include carried balances in the first day, then apply only the
+        // movements on each subsequent day. No per-borrower queries are needed.
+        let mut movements = self.storage.get_accrual_movements(
             &context.entity_id,
             &accrue.account_id,
-            accrue.by_dimension.clone(),
+            &accrue.by_dimension,
             start_date,
             end_date,
         )?;
-        let mut amounts = HashMap::new();
-
+        let mut positions = HashMap::new();
         let mut dt = start_date;
         while dt <= end_date {
             let rate = self
                 .storage
                 .get_rate(&context.entity_id, &accrue.rate_id, dt)?;
-
-            for dimension_value in &dimension_values {
-                let dim = (accrue.by_dimension.clone(), dimension_value.clone());
-                let open = self.storage.get_balance(
-                    &context.entity_id,
-                    &accrue.account_id,
-                    dt,
-                    Some(&dim),
-                )?;
-
-                let accural = match amounts.get(dimension_value) {
-                    Some(pv) => *pv,
-                    None => Decimal::ZERO,
-                };
-                let delta = calc_daily_accural_amount(rate, open + accural, &accrue.compounding);
-
-                amounts.insert(dimension_value.clone(), accural + delta);
+            if let Some(changes) = movements.remove(&dt) {
+                for (key, amount) in changes {
+                    if !amount.is_zero() {
+                        positions
+                            .entry(key)
+                            .or_insert((Decimal::ZERO, Decimal::ZERO))
+                            .0 += amount;
+                    }
+                }
+            }
+            for (balance, accrued) in positions.values_mut() {
+                *accrued +=
+                    calc_daily_accural_amount(rate, *balance + *accrued, &accrue.compounding);
             }
 
             dt = match dt.next_day() {
@@ -561,8 +563,11 @@ impl StatementExecutor {
             };
         }
 
-        for (dimension_value, amount) in amounts {
+        for (dimension_value, (_, amount)) in positions {
             let amount = amount.round_dp(2);
+            if amount.is_zero() {
+                continue;
+            }
             let dimensions = {
                 let mut dimensions = BTreeMap::new();
                 dimensions.insert(accrue.by_dimension.clone(), dimension_value);

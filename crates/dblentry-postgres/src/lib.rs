@@ -12,6 +12,7 @@ use rust_decimal::Decimal;
 use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
+use dblentry_core::storage::AccrualMovements;
 use dblentry_core::{
     AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
     LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError,
@@ -742,6 +743,37 @@ impl StorageBackend for PostgresStorage {
         Ok(DataValue::Statement(result))
     }
 
+    fn get_accrual_movements(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension_key: &str,
+        from: Date,
+        to: Date,
+    ) -> Result<AccrualMovements, StorageError> {
+        let _session = self.session.lock();
+        let mut client = self.client.lock().unwrap();
+        let rows = client.query(
+            "SELECT led.dimension_value, greatest(le.date, $4::text), SUM(le.amount::numeric)::text
+             FROM ledger_entries le
+             JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
+             WHERE le.entity_id = $1 AND le.account_id = $2 AND led.dimension_key = $3
+               AND le.date <= $5
+             GROUP BY 1, 2",
+            &[&entity_id, &account_id, &dimension_key, &date_to_str(from), &date_to_str(to)]
+        ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let mut movements = AccrualMovements::new();
+        for row in rows {
+            let value: &str = row.get(0);
+            let day = str_to_date(row.get(1));
+            let amount = Decimal::from_str_exact(row.get(2))
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let key = Arc::new(DataValue::String(Arc::from(value)));
+            movements.entry(day).or_default().insert(key, amount);
+        }
+        Ok(movements)
+    }
+
     fn get_dimension_values(
         &self,
         entity_id: &str,
@@ -753,18 +785,21 @@ impl StorageBackend for PostgresStorage {
         let _session = self.session.lock();
         let mut client = self.client.lock().unwrap();
 
+        // Ledger dates are text. In some collations a negative sentinel year
+        // sorts after positive years, so omit the lower bound for all history.
+        let lower_bound = (from != Date::MIN).then(|| date_to_str(from));
         let rows = client
             .query(
                 "SELECT DISTINCT led.dimension_value
                  FROM ledger_entries le
                  JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                  WHERE le.entity_id = $1 AND le.account_id = $2 AND led.dimension_key = $3
-                   AND le.date >= $4 AND le.date <= $5",
+                   AND ($4::text IS NULL OR le.date >= $4) AND le.date <= $5",
                 &[
                     &entity_id,
                     &account_id,
                     &dimension_key.as_ref(),
-                    &date_to_str(from),
+                    &lower_bound,
                     &date_to_str(to),
                 ],
             )

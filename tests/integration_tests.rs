@@ -5188,3 +5188,115 @@ backend_test!(
         );
     }
 );
+
+backend_test!(
+    accrue_outstanding_balances,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let results = execute_script(exec, ctx, "
+        CREATE ACCOUNT @loans ASSET;
+        CREATE ACCOUNT @cash ASSET;
+        CREATE ACCOUNT @interest INCOME;
+        CREATE RATE prime;
+        SET RATE prime 0.10 2023-01-01;
+        CREATE JOURNAL 2023-01-01, 3650, 'Opening' FOR Customer='Acme' DEBIT @loans, CREDIT @cash;
+        CREATE JOURNAL 2023-01-01, 7300, 'Branch' FOR Customer='Acme/West' DEBIT @loans, CREDIT @cash;
+        CREATE JOURNAL 2023-01-01, 3650, 'Paid' FOR Customer='Paid' DEBIT @loans, CREDIT @cash;
+        CREATE JOURNAL 2023-01-31, 3650, 'Repay' FOR Customer='Paid' DEBIT @cash, CREDIT @loans;
+        CREATE JOURNAL 2023-02-01, 3650, 'New' FOR Customer='New' DEBIT @loans, CREDIT @cash;
+        CREATE JOURNAL 2023-02-02, 3650, 'Future' FOR Customer='Future' DEBIT @loans, CREDIT @cash;
+        ACCRUE @loans FROM 2023-02-01 TO 2023-02-01 WITH RATE prime COMPOUND DAILY BY Customer
+          INTO JOURNAL 2023-02-02, 'Interest' DEBIT @loans, CREDIT @interest;
+        GET balance(@interest, 2023-02-02) AS total,
+            balance(@interest, 2023-02-02, Customer='Acme') AS group_total,
+            balance(@interest, 2023-02-02, Customer='Acme/West') AS west,
+            balance(@interest, 2023-02-02, Customer='New') AS new_loan");
+        assert_eq!(results[results.len() - 2].journals_created, 3);
+        let result = &results.last().unwrap().variables;
+        for (key, expected) in [
+            ("total", "4"),
+            ("group_total", "3"),
+            ("west", "2"),
+            ("new_loan", "1"),
+        ] {
+            assert_money(&result[key], expected, key);
+        }
+    }
+);
+
+backend_test!(
+    decimal_balances_match_statements,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let results = execute_script(exec, ctx, "
+        CREATE ACCOUNT @bank ASSET;
+        CREATE ACCOUNT @equity EQUITY;
+        CREATE JOURNAL 2024-01-01, 1000.10, 'Deposit' FOR Region='West' DEBIT @bank, CREDIT @equity;
+        CREATE JOURNAL 2024-01-02, 1000.09, 'Return' FOR Region='West' CREDIT @bank, DEBIT @equity;
+        CREATE JOURNAL 2024-01-03, 10000000000000.00, 'Deposit' FOR Region='West' DEBIT @bank, CREDIT @equity;
+        GET balance(@bank, 2024-01-02) AS small,
+            balance(@bank, 2024-01-02, Region='West') AS filtered,
+            balance(@bank, 2024-01-03) AS large,
+            statement(@bank, 2024-01-03, 2024-01-03) AS stmt,
+            statement(@bank, 2024-01-03, 2024-01-03, Region='West') AS filtered_stmt");
+        let result = &results.last().unwrap().variables;
+        for key in ["small", "filtered"] {
+            assert_money(&result[key], "0.01", key);
+        }
+        assert_money(&result["large"], "10000000000000.01", "large");
+        for key in ["stmt", "filtered_stmt"] {
+            let DataValue::Statement(rows) = &result[key] else {
+                panic!("expected statement")
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(DataValue::Money(rows[0].balance), result["large"]);
+        }
+    }
+);
+
+backend_test!(
+    accrue_case_distinct_tags,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let results = execute_script(
+            exec,
+            ctx,
+            "
+        CREATE ACCOUNT @loans ASSET;
+        CREATE ACCOUNT @cash ASSET;
+        CREATE ACCOUNT @interest INCOME;
+        CREATE RATE prime;
+        SET RATE prime 0.10 2023-01-01;
+        CREATE JOURNAL 2023-01-01, 3650, 'Carried' FOR Customer='Acme' DEBIT @loans, CREDIT @cash;
+        CREATE JOURNAL 2023-02-01, 7300, 'New' FOR Customer='acme/West' DEBIT @loans, CREDIT @cash;
+        ACCRUE @loans FROM 2023-02-01 TO 2023-02-01 WITH RATE prime COMPOUND DAILY BY Customer
+          INTO JOURNAL 2023-02-02, 'Interest' DEBIT @loans, CREDIT @interest;
+        GET balance(@interest, 2023-02-02) AS total",
+        );
+        assert_eq!(results[results.len() - 2].journals_created, 2);
+        assert_money(
+            &results.last().unwrap().variables["total"],
+            "3",
+            "each posting earns interest once",
+        );
+    }
+);
+
+backend_test!(
+    accrue_applies_movements_on_their_posting_dates,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let results = execute_script(exec, ctx, "
+        CREATE ACCOUNT @loans ASSET;
+        CREATE ACCOUNT @cash ASSET;
+        CREATE ACCOUNT @interest INCOME;
+        CREATE RATE prime;
+        SET RATE prime 0.10 2023-01-01;
+        CREATE JOURNAL 2023-01-01, 7300, 'Carried' FOR Customer='Borrower' DEBIT @loans, CREDIT @cash;
+        CREATE JOURNAL 2023-02-02, 3650, 'Repay' FOR Customer='Borrower' DEBIT @cash, CREDIT @loans;
+        CREATE JOURNAL 2023-02-02, 3650, 'Draw' FOR Customer='New' DEBIT @loans, CREDIT @cash;
+        ACCRUE @loans FROM 2023-02-01 TO 2023-02-02 WITH RATE prime COMPOUND DAILY BY Customer
+          INTO JOURNAL 2023-02-03, 'Interest' DEBIT @loans, CREDIT @interest;
+        GET balance(@interest, 2023-02-03, Customer='Borrower') AS carried,
+            balance(@interest, 2023-02-03, Customer='New') AS opened");
+        let result = &results.last().unwrap().variables;
+        assert_money(&result["carried"], "3", "two days with a partial repayment");
+        assert_money(&result["opened"], "1", "only one day after draw");
+    }
+);

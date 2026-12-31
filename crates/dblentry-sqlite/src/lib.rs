@@ -6,16 +6,56 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use bigdecimal::BigDecimal;
+use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use rusqlite::{params, Connection};
 use rust_decimal::Decimal;
 use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
+use dblentry_core::storage::AccrualMovements;
 use dblentry_core::{
     AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
     LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError,
     TransactionId,
 };
+
+// SQLite's SUM coerces decimal text to binary floating point. Keep the
+// accumulator and the value returned to the caller in decimal form.
+struct DecimalSum;
+
+fn decimal_value(value: &str) -> Result<Decimal, StorageError> {
+    Decimal::from_str_exact(value).map_err(|e| StorageError::DatabaseError(e.to_string()))
+}
+
+fn add_amount(balance: Decimal, amount: Decimal) -> Result<Decimal, StorageError> {
+    balance
+        .checked_add(amount)
+        .filter(|sum| {
+            sum.checked_sub(balance) == Some(amount) && sum.checked_sub(amount) == Some(balance)
+        })
+        .ok_or_else(|| StorageError::DatabaseError("balance exceeds decimal precision".into()))
+}
+
+impl Aggregate<BigDecimal, String> for DecimalSum {
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<BigDecimal> {
+        Ok(BigDecimal::default())
+    }
+
+    fn step(&self, ctx: &mut Context<'_>, sum: &mut BigDecimal) -> rusqlite::Result<()> {
+        let amount = decimal_value(&ctx.get::<String>(0)?)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        *sum += BigDecimal::new(amount.mantissa().into(), amount.scale().into());
+        Ok(())
+    }
+
+    fn finalize(&self, _: &mut Context<'_>, sum: Option<BigDecimal>) -> rusqlite::Result<String> {
+        // Intermediate totals can exceed Decimal::MAX before later entries cancel.
+        let total = sum.unwrap_or_default().normalized().to_plain_string();
+        decimal_value(&total).map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        Ok(total)
+    }
+}
 
 pub struct SqliteStorage {
     session: SessionLock,
@@ -31,6 +71,9 @@ impl SqliteStorage {
             Connection::open(path)
         }
         .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+
+        conn.create_aggregate_function("decimal_sum", 1, FunctionFlags::SQLITE_UTF8, DecimalSum)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
@@ -536,7 +579,7 @@ impl StorageBackend for SqliteStorage {
             Some((dim_key, dim_val)) => {
                 let dim_val_str = data_value_to_str(dim_val);
                 let mut stmt = conn.prepare(
-                    "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                    "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3
@@ -555,12 +598,12 @@ impl StorageBackend for SqliteStorage {
                         |row| row.get(0),
                     )
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
+                decimal_value(&val)?
             }
             None => {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                        "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3",
                     )
@@ -568,7 +611,7 @@ impl StorageBackend for SqliteStorage {
                 let val: String = stmt
                     .query_row(params![entity_id, account_id, date_str], |row| row.get(0))
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
+                decimal_value(&val)?
             }
         };
 
@@ -622,7 +665,7 @@ impl StorageBackend for SqliteStorage {
             Some((dim_key, dim_val)) => {
                 let dim_val_str = data_value_to_str(dim_val);
                 let val: String = conn.query_row(
-                    "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                    "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3
@@ -630,19 +673,19 @@ impl StorageBackend for SqliteStorage {
                     params![entity_id, account_id, date_to_str(balance_date), dim_key.as_ref(), dim_val_str, escape_like(&dim_val_str)],
                     |row| row.get(0),
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
+                decimal_value(&val)?
             }
             None => {
                 let val: String = conn
                     .query_row(
-                        "SELECT CAST(COALESCE(SUM(le.amount), 0) AS TEXT)
+                        "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3",
                         params![entity_id, account_id, date_to_str(balance_date)],
                         |row| row.get(0),
                     )
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                Decimal::from_str(&val).unwrap_or(Decimal::ZERO)
+                decimal_value(&val)?
             }
         };
 
@@ -705,8 +748,8 @@ impl StorageBackend for SqliteStorage {
 
         let mut result = Vec::new();
         for (jid_str, date_str_row, desc, amt_str) in rows {
-            let amount = Decimal::from_str(&amt_str).unwrap_or(Decimal::ZERO);
-            opening_balance += amount;
+            let amount = decimal_value(&amt_str)?;
+            opening_balance = add_amount(opening_balance, amount)?;
             let journal_id = Uuid::parse_str(&jid_str).map(|u| u.as_u128()).unwrap_or(0);
             result.push(StatementTxn {
                 journal_id,
@@ -718,6 +761,57 @@ impl StorageBackend for SqliteStorage {
         }
 
         Ok(DataValue::Statement(result))
+    }
+
+    fn get_accrual_movements(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        dimension_key: &str,
+        from: Date,
+        to: Date,
+    ) -> Result<AccrualMovements, StorageError> {
+        let _session = self.session.lock();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT led.dimension_value, max(le.date, ?4), decimal_sum(le.amount)
+             FROM ledger_entries le
+             JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
+             WHERE le.entity_id = ?1 AND le.account_id = ?2 AND led.dimension_key = ?3
+               AND le.date <= ?5
+             GROUP BY 1, 2",
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    entity_id,
+                    account_id,
+                    dimension_key,
+                    date_to_str(from),
+                    date_to_str(to)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let mut movements = AccrualMovements::new();
+        for row in rows {
+            let (value, day, amount) =
+                row.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            let key = Arc::new(DataValue::String(Arc::from(value)));
+            movements
+                .entry(str_to_date(&day))
+                .or_default()
+                .insert(key, decimal_value(&amount)?);
+        }
+        Ok(movements)
     }
 
     fn get_dimension_values(
@@ -1189,6 +1283,84 @@ impl StorageBackend for SqliteStorage {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn only_the_final_aggregate_must_fit_in_decimal() {
+        let store = SqliteStorage::new(":memory:").unwrap();
+        for (id, account_type) in [
+            ("bank", AccountType::Asset),
+            ("equity", AccountType::Equity),
+        ] {
+            store
+                .create_account(
+                    "default",
+                    &AccountExpression {
+                        id: Arc::from(id),
+                        account_type,
+                        unit_rate_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        let start = Date::from_calendar_date(2024, Month::January, 1).unwrap();
+        for (day, amount) in [
+            Decimal::MAX,
+            Decimal::ONE,
+            Decimal::NEGATIVE_ONE,
+            Decimal::ZERO,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .create_journal(
+                    "default",
+                    &CreateJournalCommand {
+                        date: start + time::Duration::days(day as i64),
+                        description: Arc::from("Boundary"),
+                        amount,
+                        ledger_entries: vec![
+                            LedgerEntryCommand::Debit {
+                                account_id: Arc::from("bank"),
+                                amount,
+                                units: None,
+                            },
+                            LedgerEntryCommand::Credit {
+                                account_id: Arc::from("equity"),
+                                amount,
+                                units: None,
+                            },
+                        ],
+                        dimensions: BTreeMap::new(),
+                    },
+                )
+                .unwrap();
+        }
+        let overflow = start.next_day().unwrap();
+        assert!(store
+            .get_balance("default", "bank", overflow, None)
+            .is_err());
+        let restored = overflow.next_day().unwrap();
+        assert_eq!(
+            store
+                .get_balance("default", "bank", restored, None)
+                .unwrap(),
+            Decimal::MAX
+        );
+        let stmt = store
+            .get_statement(
+                "default",
+                "bank",
+                Bound::Excluded(restored),
+                Bound::Unbounded,
+                None,
+            )
+            .unwrap();
+        let DataValue::Statement(rows) = stmt else {
+            panic!("expected statement")
+        };
+        assert_eq!(rows[0].balance, Decimal::MAX);
+    }
 
     #[test]
     fn test_sqlite_basic_operations() {
