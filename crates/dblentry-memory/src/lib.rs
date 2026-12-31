@@ -1,3 +1,4 @@
+use dblentry_core::decimal::{add_amount, ExactSum};
 use dblentry_core::transactions::SessionLock;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -265,7 +266,7 @@ impl StorageBackend for InMemoryStorage {
             .ledger_accounts
             .get(account_id)
             .ok_or_else(|| StorageError::AccountNotFound(account_id.to_string()))?;
-        Ok(acct.get_balance(date, dimension))
+        acct.get_balance(date, dimension)
     }
 
     fn get_statement(
@@ -285,7 +286,7 @@ impl StorageBackend for InMemoryStorage {
             .ledger_accounts
             .get(account_id)
             .ok_or_else(|| StorageError::AccountNotFound(account_id.to_string()))?;
-        let entries = acct.get_statement(from, to, dimension);
+        let entries = acct.get_statement(from, to, dimension)?;
 
         let mut result = Vec::new();
         for e in entries {
@@ -320,16 +321,25 @@ impl StorageBackend for InMemoryStorage {
             .ledger_accounts
             .get(account_id)
             .ok_or_else(|| StorageError::AccountNotFound(account_id.to_string()))?;
-        let mut movements = AccrualMovements::new();
+        let mut movements: BTreeMap<Date, HashMap<_, ExactSum>> = BTreeMap::new();
         for (&date, day) in account.days.range(..=to) {
             if let Some(values) = day.sum_by_dimension.get(dimension_key) {
                 let changes = movements.entry(date.max(from)).or_default();
                 for (key, amount) in values {
-                    *changes.entry(key.clone()).or_default() += amount;
+                    changes.entry(key.clone()).or_default().merge(amount);
                 }
             }
         }
-        Ok(movements)
+        movements
+            .into_iter()
+            .map(|(date, values)| {
+                let changes = values
+                    .into_iter()
+                    .map(|(key, sum)| Ok((key, sum.finish()?)))
+                    .collect::<Result<_, StorageError>>()?;
+                Ok((date, changes))
+            })
+            .collect()
     }
 
     fn get_dimension_values(
@@ -547,20 +557,25 @@ impl LedgerStore {
         &self,
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
-    ) -> Decimal {
-        let mut balance = Decimal::ZERO;
-        let days = self.days.range((Bound::Unbounded, Bound::Included(date)));
-        for (_, day) in days {
-            match &dimension {
-                Some(dimension) => {
-                    balance += day.get_balance(dimension);
+    ) -> Result<Decimal, StorageError> {
+        let mut balance = ExactSum::default();
+        for day in self.days.range(..=date).map(|(_, day)| day) {
+            if let Some(key) = dimension {
+                if let Some(direct) = day
+                    .sum_by_dimension
+                    .get(&key.0)
+                    .and_then(|values| values.get(&key.1))
+                {
+                    balance.merge(direct);
                 }
-                None => {
-                    balance += day.total;
+                if let Some(children) = day.descendants.get(key) {
+                    balance.merge(children);
                 }
+            } else {
+                balance.merge(&day.total);
             }
         }
-        balance
+        balance.finish()
     }
 
     pub fn get_statement(
@@ -568,7 +583,7 @@ impl LedgerStore {
         from: Bound<Date>,
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
-    ) -> Vec<(u128, Decimal, Decimal)> {
+    ) -> Result<Vec<(u128, Decimal, Decimal)>, StorageError> {
         let mut result = Vec::new();
 
         let balance_date = match from {
@@ -577,18 +592,18 @@ impl LedgerStore {
             Bound::Unbounded => Date::MIN,
         };
 
-        let mut balance = self.get_balance(balance_date, dimension);
+        let mut balance = self.get_balance(balance_date, dimension)?;
 
         let days = self.days.range((from, to));
         for (_, day) in days {
             let entries = day.get_entries(dimension);
             for (jid, amt) in entries {
-                balance += amt;
+                balance = add_amount(balance, amt)?;
                 result.push((jid, amt, balance));
             }
         }
 
-        result
+        Ok(result)
     }
 
     pub fn get_dimension_values(
@@ -611,9 +626,9 @@ impl LedgerStore {
 
 #[derive(Debug, Clone)]
 struct LedgerDay {
-    descendants: HashMap<(Arc<str>, Arc<DataValue>), Decimal>,
-    sum_by_dimension: HashMap<Arc<str>, HashMap<Arc<DataValue>, Decimal>>,
-    total: Decimal,
+    descendants: HashMap<(Arc<str>, Arc<DataValue>), ExactSum>,
+    sum_by_dimension: HashMap<Arc<str>, HashMap<Arc<DataValue>, ExactSum>>,
+    total: ExactSum,
     // Multiple legs of one journal can post to this account. Preserve posting order.
     entries: Vec<(u128, Decimal)>,
     entry_by_dimension: HashMap<(Arc<str>, Arc<DataValue>), Vec<usize>>,
@@ -624,7 +639,7 @@ impl LedgerDay {
         Self {
             descendants: HashMap::new(),
             sum_by_dimension: HashMap::new(),
-            total: Decimal::ZERO,
+            total: ExactSum::default(),
             entries: Vec::new(),
             entry_by_dimension: HashMap::new(),
         }
@@ -666,35 +681,25 @@ impl LedgerDay {
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
         amount: Decimal,
     ) {
-        self.total += amount;
+        self.total.push(amount);
         for (dimension, value) in dimensions {
             let dim_map = self.sum_by_dimension.entry(dimension.clone()).or_default();
 
             // Store at exact value
-            *dim_map.entry(value.clone()).or_insert(Decimal::ZERO) += amount;
+            dim_map.entry(value.clone()).or_default().push(amount);
 
             // Also store at each ancestor prefix for hierarchical queries
             if let DataValue::String(s) = value.as_ref() {
                 for prefix in ancestor_prefixes(s) {
                     let ancestor_val: Arc<DataValue> =
                         Arc::new(DataValue::String(Arc::from(prefix.as_str())));
-                    *self
-                        .descendants
+                    self.descendants
                         .entry((dimension.clone(), ancestor_val))
-                        .or_default() += amount;
+                        .or_default()
+                        .push(amount);
                 }
             }
         }
-    }
-
-    pub fn get_balance(&self, dimension: &(Arc<str>, Arc<DataValue>)) -> Decimal {
-        let direct = self
-            .sum_by_dimension
-            .get(&dimension.0)
-            .and_then(|values| values.get(&dimension.1))
-            .copied()
-            .unwrap_or_default();
-        direct + self.descendants.get(dimension).copied().unwrap_or_default()
     }
 
     pub fn get_dimension_values(&self, dimension: Arc<str>) -> HashSet<Arc<DataValue>> {

@@ -5,6 +5,7 @@ edition = "2021"
 description = "Core types and traits for DblEntry storage backends"
 
 [dependencies]
+bigdecimal = "0.4.11"
 parking_lot = "0.12"
 rust_decimal = { version = "1.31", features = ["maths"] }
 serde = { version = "1.0", features = ["derive"] }

@@ -41,6 +41,8 @@ macro_rules! backend_test {
     };
 }
 
+mod precision;
+
 fn register_functions(
     registry: &FunctionRegistry,
     storage: &Arc<dyn dblentry::storage::StorageBackend>,

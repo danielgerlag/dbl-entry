@@ -1,4 +1,5 @@
-use std::{collections::BTreeMap, str::FromStr, sync::Arc};
+use dblentry_core::decimal::{add_amount, decimal_value, multiply_amount};
+use std::{collections::BTreeMap, sync::Arc};
 
 use rust_decimal::{Decimal, MathematicalOps};
 use time::Date;
@@ -190,14 +191,16 @@ impl ExpressionEvaluator {
                 ast::Literal::Text(t) => DataValue::String(t.clone()),
                 ast::Literal::Null => DataValue::Null,
                 ast::Literal::Integer(i) => DataValue::Int(*i),
-                ast::Literal::Real(r) => {
-                    DataValue::Money(Decimal::from_str(r).unwrap_or(Decimal::ZERO))
-                }
+                ast::Literal::Real(r) => DataValue::Money(
+                    decimal_value(r)
+                        .map_err(|e| EvaluationError::InvalidArgument(e.to_string()))?,
+                ),
                 ast::Literal::Date(d) => DataValue::Date(*d),
                 ast::Literal::Account(a) => DataValue::AccountId(a.clone()),
-                ast::Literal::Percentage(p) => {
-                    DataValue::Percentage(Decimal::from_str(p).unwrap_or(Decimal::ZERO))
-                }
+                ast::Literal::Percentage(p) => DataValue::Percentage(
+                    decimal_value(p)
+                        .map_err(|e| EvaluationError::InvalidArgument(e.to_string()))?,
+                ),
             },
             ast::UnaryExpression::Property { name, key } => match context.get_variable(name) {
                 Some(DataValue::Map(o)) => match o.get(key) {
@@ -312,12 +315,14 @@ impl ExpressionEvaluator {
                 let n2 = self.evaluate_expression(context, e2)?;
                 match (n1, n2) {
                     (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 + n2),
-                    (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 + n2),
+                    (DataValue::Money(n1), DataValue::Money(n2)) => {
+                        DataValue::Money(add_amount(n1, n2)?)
+                    }
                     (DataValue::Int(n1), DataValue::Money(n2)) => {
-                        DataValue::Money(Decimal::from(n1) + n2)
+                        DataValue::Money(add_amount(Decimal::from(n1), n2)?)
                     }
                     (DataValue::Money(n1), DataValue::Int(n2)) => {
-                        DataValue::Money(n1 + Decimal::from(n2))
+                        DataValue::Money(add_amount(n1, Decimal::from(n2))?)
                     }
                     //(QueryValue::Date(d1), QueryValue::Date(d2)) => QueryValue::Date(d1.add(d2)),
                     (DataValue::Int(n1), DataValue::String(s2)) => {
@@ -340,12 +345,14 @@ impl ExpressionEvaluator {
                 let n2 = self.evaluate_expression(context, e2)?;
                 match (n1, n2) {
                     (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 - n2),
-                    (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 - n2),
+                    (DataValue::Money(n1), DataValue::Money(n2)) => {
+                        DataValue::Money(add_amount(n1, -n2)?)
+                    }
                     (DataValue::Int(n1), DataValue::Money(n2)) => {
-                        DataValue::Money(Decimal::from(n1) - n2)
+                        DataValue::Money(add_amount(Decimal::from(n1), -n2)?)
                     }
                     (DataValue::Money(n1), DataValue::Int(n2)) => {
-                        DataValue::Money(n1 - Decimal::from(n2))
+                        DataValue::Money(add_amount(n1, -Decimal::from(n2))?)
                     }
                     _ => DataValue::Null,
                 }
@@ -355,12 +362,14 @@ impl ExpressionEvaluator {
                 let n2 = self.evaluate_expression(context, e2)?;
                 match (n1, n2) {
                     (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 * n2),
-                    (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 * n2),
+                    (DataValue::Money(n1), DataValue::Money(n2)) => {
+                        DataValue::Money(multiply_amount(n1, n2)?)
+                    }
                     (DataValue::Int(n1), DataValue::Money(n2)) => {
-                        DataValue::Money(Decimal::from(n1) * n2)
+                        DataValue::Money(multiply_amount(Decimal::from(n1), n2)?)
                     }
                     (DataValue::Money(n1), DataValue::Int(n2)) => {
-                        DataValue::Money(n1 * Decimal::from(n2))
+                        DataValue::Money(multiply_amount(n1, Decimal::from(n2))?)
                     }
                     _ => DataValue::Null,
                 }

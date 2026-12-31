@@ -1,3 +1,4 @@
+use dblentry_core::decimal::{add_amount, multiply_amount};
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Display,
@@ -327,7 +328,7 @@ impl StatementExecutor {
                         };
                         LedgerEntryCommand::Debit {
                             account_id: op.account.clone(),
-                            amount: units * price,
+                            amount: multiply_amount(units, price)?,
                             units: Some(units),
                         }
                     } else {
@@ -340,7 +341,7 @@ impl StatementExecutor {
                                 {
                                     DataValue::Money(d) => d,
                                     DataValue::Int(i) => Decimal::from(i),
-                                    DataValue::Percentage(p) => journal_amount * p,
+                                    DataValue::Percentage(p) => multiply_amount(journal_amount, p)?,
                                     _ => return Err(EvaluationError::InvalidType),
                                 },
                                 None => journal_amount,
@@ -369,7 +370,7 @@ impl StatementExecutor {
                         };
                         LedgerEntryCommand::Credit {
                             account_id: op.account.clone(),
-                            amount: units * price,
+                            amount: multiply_amount(units, price)?,
                             units: Some(units),
                         }
                     } else {
@@ -382,7 +383,7 @@ impl StatementExecutor {
                                 {
                                     DataValue::Money(d) => d,
                                     DataValue::Int(i) => Decimal::from(i),
-                                    DataValue::Percentage(p) => journal_amount * p,
+                                    DataValue::Percentage(p) => multiply_amount(journal_amount, p)?,
                                     _ => return Err(EvaluationError::InvalidType),
                                 },
                                 None => journal_amount,
@@ -545,10 +546,10 @@ impl StatementExecutor {
             if let Some(changes) = movements.remove(&dt) {
                 for (key, amount) in changes {
                     if !amount.is_zero() {
-                        positions
+                        let position = positions
                             .entry(key)
-                            .or_insert((Decimal::ZERO, Decimal::ZERO))
-                            .0 += amount;
+                            .or_insert((Decimal::ZERO, Decimal::ZERO));
+                        position.0 = add_amount(position.0, amount)?;
                     }
                 }
             }
