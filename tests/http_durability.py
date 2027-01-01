@@ -61,6 +61,45 @@ def server(binary, backend, directory, auth=False):
             proc.wait(timeout=10)
 
 
+def probe(port, path, expected):
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        data = json.load(response)
+        if response.status != expected or data["status"] != ("ok" if expected == 200 else "unavailable"):
+            raise AssertionError((path, expected, response.status, data))
+
+
+def check_probes(binary, backend):
+    # Use a fresh SQLite file. The PostgreSQL CI database is disposable.
+    with tempfile.TemporaryDirectory() as tmp, server(binary, backend, Path(tmp), auth=True) as port:
+        probe(port, "/health", 200)
+        probe(port, "/ready", 200)
+        if backend == "sqlite":
+            with contextlib.closing(sqlite3.connect(Path(tmp) / "test.db")) as db:
+                db.execute("ALTER TABLE entities RENAME TO unavailable")
+                probe(port, "/ready", 503)
+                probe(port, "/health", 200)
+                db.execute("ALTER TABLE unavailable RENAME TO entities")
+        elif backend == "postgres":
+            # Keep the read blocked past the readiness deadline. The server
+            # runs with one async worker so a blocking handler would stall it.
+            with subprocess.Popen(
+                ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", os.environ["DBLENTRY_TEST_POSTGRES_URL"]],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as blocker:
+                try:
+                    blocker.stdin.write("BEGIN; LOCK TABLE entities IN ACCESS EXCLUSIVE MODE; SELECT 1;\n")
+                    blocker.stdin.flush()
+                    if blocker.stdout.readline().strip() != "1":
+                        raise AssertionError("could not lock entities")
+                    probe(port, "/ready", 503)
+                    probe(port, "/health", 200)
+                finally:
+                    blocker.communicate("ROLLBACK;\n", timeout=10)
+        probe(port, "/ready", 200)
+
+
 def request(port, query, expect_error=False):
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=15)) as conn:
         conn.request("POST", "/api/v1/fql", query,
@@ -197,6 +236,7 @@ def main():
     entity = marker.read_text()
     if args.phase == "write":
         for backend in ("memory", "sqlite", "postgres"):
+            check_probes(args.binary, backend)
             check_callers(args.binary, directory, backend, entity + "-deposit")
     for backend in ("sqlite", "postgres"):
         with server(args.binary, backend, directory) as port:
