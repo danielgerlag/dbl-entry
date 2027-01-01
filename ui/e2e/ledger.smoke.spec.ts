@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Page } from '@playwright/test'
 
 test('query editor posts a deposit, shows a rejected journal and retains the balance', async ({ page }) => {
   await page.goto('/query')
@@ -147,4 +147,124 @@ test('rejected account creation keeps the dialog open for a corrected retry', as
   await expect(dialog).toBeHidden()
   await expect(page.getByText('Account created', { exact: true })).toBeVisible()
   await expect(page.getByRole('cell', { name: id + 'new', exact: true })).toBeVisible()
+})
+
+test('REST reports require a complete dimension filter', async ({ request }) => {
+  const id = 'scope' + Date.now()
+  const seed = await request.post('/fql', { data: `CREATE ACCOUNT @${id} ASSET; CREATE ACCOUNT @${id}Eq EQUITY;
+    CREATE JOURNAL 2024-01-01, 10, 'first' FOR Project='A' DEBIT @${id}, CREDIT @${id}Eq;
+    CREATE JOURNAL 2024-01-01, 20, 'second' FOR Project='B' DEBIT @${id}, CREDIT @${id}Eq;` })
+  expect((await seed.json()).success).toBe(true)
+  for (const route of ['balance?date=2024-12-31', 'statement?from=2024-01-01&to=2024-12-31']) {
+    const url = `/api/accounts/${id}/${route}`
+    for (const half of ['dimension_key=Project', 'dimension_value=A']) {
+      expect((await request.get(url + '&' + half)).status()).toBe(400)
+    }
+    const all = await (await request.get(url)).json()
+    const filtered = await (await request.get(url + '&dimension_key=Project&dimension_value=A')).json()
+    if (route.startsWith('balance')) {
+      expect(all.data.trim()).toBe('result: 30')
+      expect(filtered.data.trim()).toBe('result: 10')
+    } else {
+      expect(all.data).toContain('second')
+      expect(filtered.data).toContain('first')
+      expect(filtered.data).not.toContain('second')
+    }
+  }
+})
+
+// Gate a real request and wait for the browser to render its late response.
+async function delayFql(page: Page, fragment: string) {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const matches = (body: string | null) => !!body?.includes(fragment)
+  const blocked = page.waitForRequest(req => matches(req.postData()))
+  await page.route('**/api/v1/fql', async route => {
+    if (matches(route.request().postData())) await gate
+    await route.continue()
+  })
+  return {
+    blocked,
+    async finish() {
+      const response = page.waitForResponse(res => matches(res.request().postData()))
+      release()
+      await (await response).finished()
+      await page.waitForLoadState('networkidle')
+      await page.unroute('**/api/v1/fql')
+    },
+  }
+}
+
+test('account and statement responses stay with the correct book and filter', async ({ page }) => {
+  const a = 'accounts' + Date.now()
+  const b = a + 'Other'
+  const seed = await page.request.post('/fql', { data: `CREATE ENTITY '${a}'; USE ENTITY '${a}';
+    CREATE ACCOUNT @first ASSET; CREATE ACCOUNT @second ASSET; CREATE ACCOUNT @equity EQUITY;
+    CREATE JOURNAL 2025-01-01, 98, 'first-only' DEBIT @first, CREDIT @equity;
+    CREATE JOURNAL 2025-01-01, 33, 'second-only' FOR Project='A' DEBIT @second, CREDIT @equity;
+    CREATE ENTITY '${b}'; USE ENTITY '${b}'; CREATE ACCOUNT @other ASSET;` })
+  expect((await seed.json()).success).toBe(true)
+  await page.clock.install({ time: new Date('2025-03-02T12:00:00Z') })
+  await page.goto('/accounts')
+  const entity = page.locator('.entity-selector select')
+  const cell = (name: string) => page.getByRole('cell', { name, exact: true })
+  const list = await delayFql(page, `'${a}'`)
+  await entity.selectOption(a)
+  await list.blocked
+  await entity.selectOption(b)
+  await expect(cell('other')).toBeVisible()
+  await list.finish()
+  await expect(cell('other')).toBeVisible()
+  await expect(cell('first')).toHaveCount(0)
+  await entity.selectOption(a)
+  await cell('first').click()
+  const load = page.getByRole('button', { name: 'Load Statement' })
+  const stmt = await delayFql(page, 'statement(@first')
+  await load.click()
+  await stmt.blocked
+  await cell('second').click()
+  await stmt.finish()
+  await expect(cell('first-only')).toHaveCount(0)
+  await page.getByPlaceholder('e.g. Customer').fill('Project')
+  await expect(load).toBeDisabled()
+  await page.getByPlaceholder('e.g. Acme').fill('A')
+  await load.click()
+  await expect(cell('second-only')).toBeVisible()
+  await page.getByPlaceholder('e.g. Customer').clear()
+  await expect(cell('second-only')).toHaveCount(0)
+  await expect(load).toBeDisabled()
+})
+
+test('rate results clear on edits and ignore late responses after switching books', async ({ page }) => {
+  const a = 'rates' + Date.now()
+  const b = a + 'Other'
+  const seed = await page.request.post('/fql', { data: `CREATE ENTITY '${a}'; USE ENTITY '${a}';
+    CREATE RATE Eur; SET RATE Eur 0.8 2024-01-01; CREATE RATE Jpy; SET RATE Jpy 150 2024-01-01;
+    CREATE ENTITY '${b}'; USE ENTITY '${b}'; CREATE RATE Eur; SET RATE Eur 0.6 2024-01-01;` })
+  expect((await seed.json()).success).toBe(true)
+  await page.clock.install({ time: new Date('2025-03-02T12:00:00Z') })
+  await page.goto('/rates')
+  const entity = page.locator('.entity-selector select')
+  await entity.selectOption(a)
+  const id = page.getByPlaceholder('usd_eur', { exact: true })
+  const lookup = page.getByRole('button', { name: 'Look Up' })
+  const result = page.locator('.card .card')
+  await id.fill('Eur')
+  await lookup.click()
+  await expect(result).toContainText('0.8')
+  await id.fill('Jpy')
+  await expect(result).toHaveCount(0)
+  await lookup.click()
+  await expect(result).toContainText('150')
+  const pending = await delayFql(page, `'${a}'`)
+  await id.fill('Eur')
+  await lookup.click()
+  await pending.blocked
+  await entity.selectOption(b)
+  await lookup.click()
+  await expect(result).toContainText('0.6')
+  await pending.finish()
+  await expect(result).toContainText('0.6')
+  await entity.selectOption(a)
+  await expect(result).toHaveCount(0)
 })

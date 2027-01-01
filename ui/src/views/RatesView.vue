@@ -53,7 +53,7 @@
           <label>Date</label>
           <DatePicker v-model="lookupDate" dateFormat="yy-mm-dd" showIcon />
         </div>
-        <Button label="Look Up" icon="pi pi-search" @click="doLookup" />
+        <Button :disabled="!lookupId || !lookupDate" label="Look Up" icon="pi pi-search" @click="doLookup" />
       </div>
       <div v-if="lookupResult !== null" class="card" style="margin-top: 0.5rem;">
         <strong>{{ lookupId }}</strong> at {{ formatDate(lookupDate) }}: <strong>{{ lookupResult }}</strong>
@@ -63,7 +63,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { executeFql, executeFqlV1, errorMessage, getResultValue, escapeFql } from '../api/client'
 import { useEntityStore } from '../stores/entity'
 import Button from 'primevue/button'
@@ -82,6 +82,15 @@ const setMsg = ref('')
 const lookupId = ref('')
 const lookupDate = ref(new Date())
 const lookupResult = ref<string | null>(null)
+
+let lookupRequest = 0
+
+function clearLookup() {
+  ++lookupRequest
+  lookupResult.value = null
+}
+
+watch([lookupId, lookupDate, () => entityStore.activeEntity], clearLookup, { flush: 'sync' })
 
 function formatDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
@@ -105,6 +114,7 @@ async function doSetRate() {
   try {
     const resp = await executeFql(`SET RATE ${setRateId.value} ${setRateValue.value} ${date};`, entityStore.activeEntity)
     setMsg.value = resp.success ? `✓ Rate set: ${setRateId.value} = ${setRateValue.value} on ${date}` : resp.error || 'Error'
+    if (resp.success) clearLookup()
     if (resp.success) toast.add({ severity: 'success', summary: 'Rate updated', detail: `${setRateId.value} = ${setRateValue.value}`, life: 3000 })
   } catch (e: any) {
     setMsg.value = e.message
@@ -113,10 +123,13 @@ async function doSetRate() {
 }
 
 async function doLookup() {
-  if (!lookupId.value) return
+  if (!lookupId.value || !lookupDate.value) return
+  clearLookup()
+  const request = lookupRequest
   const date = formatDate(lookupDate.value)
   try {
     const resp = await executeFqlV1(`GET fx_rate('${escapeFql(lookupId.value)}', ${date}) AS rate`, entityStore.activeEntity)
+    if (request !== lookupRequest) return
     if (resp.success) {
       const rateVal = getResultValue(resp, 'rate')
       if (rateVal && rateVal.type === 'money') {
@@ -130,6 +143,7 @@ async function doLookup() {
       lookupResult.value = errorMessage(resp.error, 'Not found')
     }
   } catch (e: any) {
+    if (request !== lookupRequest) return
     lookupResult.value = null
     toast.add({ severity: 'error', summary: 'Lookup failed', detail: e.message, life: 5000 })
   }

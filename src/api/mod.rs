@@ -57,3 +57,20 @@ pub fn public_error(error: &EvaluationError) -> String {
         error.to_string()
     }
 }
+
+/// A partial filter must never turn a scoped report into an unfiltered one.
+pub fn report_dimension(key: Option<&str>, value: Option<&str>) -> Result<String, &'static str> {
+    match (key, value) {
+        (None, None) => Ok(String::new()),
+        (Some(key), Some(value)) => {
+            let mut chars = key.chars();
+            if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err("Invalid dimension key");
+            }
+            Ok(format!(", {key}='{}'", value.replace('\'', "''")))
+        }
+        _ => Err("Supply both dimension_key and dimension_value or omit both"),
+    }
+}

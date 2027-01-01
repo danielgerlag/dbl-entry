@@ -743,14 +743,12 @@ async fn rest_get_balance(
             "Invalid date format: expected YYYY-MM-DD".to_string(),
         );
     }
-    let dim = match (&params.dimension_key, &params.dimension_value) {
-        (Some(k), Some(v)) => {
-            if !is_safe_identifier(k) {
-                return rest_err(StatusCode::BAD_REQUEST, "Invalid dimension key".to_string());
-            }
-            format!(", {}='{}'", k, escape_fql(v))
-        }
-        _ => String::new(),
+    let dim = match dblentry::api::report_dimension(
+        params.dimension_key.as_deref(),
+        params.dimension_value.as_deref(),
+    ) {
+        Ok(dim) => dim,
+        Err(message) => return rest_err(StatusCode::BAD_REQUEST, message.into()),
     };
     let fql = format!("GET balance(@{}, {}{}) AS result", id, params.date, dim);
     execute_fql_rest(&exec, &fql).await
@@ -770,14 +768,12 @@ async fn rest_get_statement(
             "Invalid date format: expected YYYY-MM-DD".to_string(),
         );
     }
-    let dim = match (&params.dimension_key, &params.dimension_value) {
-        (Some(k), Some(v)) => {
-            if !is_safe_identifier(k) {
-                return rest_err(StatusCode::BAD_REQUEST, "Invalid dimension key".to_string());
-            }
-            format!(", {}='{}'", k, escape_fql(v))
-        }
-        _ => String::new(),
+    let dim = match dblentry::api::report_dimension(
+        params.dimension_key.as_deref(),
+        params.dimension_value.as_deref(),
+    ) {
+        Ok(dim) => dim,
+        Err(message) => return rest_err(StatusCode::BAD_REQUEST, message.into()),
     };
     let fql = format!(
         "GET statement(@{}, {}, {}{}) AS result",

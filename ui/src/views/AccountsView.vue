@@ -11,7 +11,7 @@
       </div>
 
       <DataTable :value="accounts" stripedRows size="small" :loading="loading"
-                 selectionMode="single" v-model:selection="selectedAccount" @row-select="onAccountSelect">
+                 selectionMode="single" v-model:selection="selectedAccount">
         <template #empty>
           <div class="empty-state">No accounts found. Create one to get started.</div>
         </template>
@@ -46,8 +46,10 @@
           <label>Dimension Value</label>
           <InputText v-model="dimValue" placeholder="e.g. Acme" />
         </div>
-        <Button label="Load Statement" icon="pi pi-search" @click="loadStatement" :loading="stmtLoading" />
+        <Button label="Load Statement" icon="pi pi-search" @click="loadStatement" :loading="stmtLoading" :disabled="!canLoadStatement" />
       </div>
+
+      <small v-if="!validFilter" role="alert">Enter both dimension fields or clear both. A key starts with a letter and uses letters, digits or underscores.</small>
 
       <DataTable :value="statement" stripedRows size="small" v-if="statement.length > 0 || stmtLoading" :loading="stmtLoading">
         <Column field="date" header="Date" />
@@ -81,7 +83,7 @@
 
 <script setup lang="ts">
 import { formatMoney } from '../lib/money'
-import { ref, onMounted, watch } from 'vue'
+import { computed, ref, onMounted, watch } from 'vue'
 import { executeFql, executeFqlV1, errorMessage, getResultValue, escapeFql, type TrialBalanceItemDto, type StatementTxnDto } from '../api/client'
 import { useEntityStore } from '../stores/entity'
 import DataTable from 'primevue/datatable'
@@ -113,32 +115,46 @@ function formatDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
+let accountsRequest = 0
+let statementRequest = 0
+const validFilter = computed(() =>
+  (!dimKey.value && !dimValue.value) ||
+  (/^[A-Za-z][A-Za-z0-9_]*$/.test(dimKey.value) && !!dimValue.value))
+const canLoadStatement = computed(() => validFilter.value && !!stmtFrom.value && !!stmtTo.value)
+
+watch([selectedAccount, stmtFrom, stmtTo, dimKey, dimValue], () => {
+  ++statementRequest
+  statement.value = []
+  stmtLoading.value = false
+}, { flush: 'sync' })
+
 async function loadAccounts() {
+  const request = ++accountsRequest
+  accounts.value = []
   loading.value = true
   selectedAccount.value = null
   statement.value = []
   try {
     const today = formatDate(new Date())
     const resp = await executeFqlV1(`GET trial_balance(${today}) AS tb`, entityStore.activeEntity)
-    if (resp.success) {
-      const tbVal = getResultValue(resp, 'tb')
-      if (tbVal && tbVal.type === 'trial_balance') {
-        accounts.value = tbVal.value
-      }
+    if (request !== accountsRequest) return
+    if (!resp.success) throw new Error(errorMessage(resp.error, 'Could not load accounts'))
+    const tbVal = getResultValue(resp, 'tb')
+    if (tbVal && tbVal.type === 'trial_balance') {
+      accounts.value = tbVal.value
     }
   } catch (e: any) {
+    if (request !== accountsRequest) return
     toast.add({ severity: 'error', summary: 'Failed to load accounts', detail: e.message, life: 5000 })
   } finally {
-    loading.value = false
+    if (request === accountsRequest) loading.value = false
   }
 }
 
-function onAccountSelect() {
-  statement.value = []
-}
-
 async function loadStatement() {
-  if (!selectedAccount.value) return
+  if (!selectedAccount.value || !canLoadStatement.value) return
+  const request = ++statementRequest
+  statement.value = []
   const id = selectedAccount.value.account_id
   const from = formatDate(stmtFrom.value)
   const to = formatDate(stmtTo.value)
@@ -149,6 +165,7 @@ async function loadStatement() {
   stmtLoading.value = true
   try {
     const resp = await executeFqlV1(`GET statement(@${id}, ${from}, ${to}${dim}) AS stmt`, entityStore.activeEntity)
+    if (request !== statementRequest) return
     if (resp.success) {
       const stmtVal = getResultValue(resp, 'stmt')
       if (stmtVal && stmtVal.type === 'statement') {
@@ -161,9 +178,10 @@ async function loadStatement() {
       toast.add({ severity: 'error', summary: 'Statement error', detail: errorMessage(resp.error, 'Unknown error'), life: 5000 })
     }
   } catch (e: any) {
+    if (request !== statementRequest) return
     toast.add({ severity: 'error', summary: 'Failed to load statement', detail: e.message, life: 5000 })
   } finally {
-    stmtLoading.value = false
+    if (request === statementRequest) stmtLoading.value = false
   }
 }
 
@@ -182,5 +200,5 @@ async function doCreate() {
 }
 
 onMounted(loadAccounts)
-watch(() => entityStore.activeEntity, () => loadAccounts())
+watch(() => entityStore.activeEntity, loadAccounts, { flush: 'sync' })
 </script>

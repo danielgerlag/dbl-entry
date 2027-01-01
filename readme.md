@@ -216,6 +216,8 @@ The gRPC listener has no authenticated caller identity. It uses a separate share
 | `POST` | `/api/rates/:id` | Set rate value |
 | `GET` | `/api/trial-balance?date=...` | Trial balance |
 
+For balance and statement reports, supply both `dimension_key` and `dimension_value` or omit both. For example, append `&dimension_key=Project&dimension_value=A` to filter by project. An incomplete pair returns HTTP 400 or gRPC `INVALID_ARGUMENT`.
+
 ### Operations
 
 | Method | Endpoint | Description |
