@@ -1007,7 +1007,8 @@ impl StatementExecutor {
             _ => return Err(EvaluationError::InvalidType),
         };
 
-        let proceeds = multiply_amount(units, price)?;
+        // Validate the aggregate proceeds even when several postings are needed.
+        multiply_amount(units, price)?;
 
         // Evaluate dimensions for the SELL
         let mut dim_map = BTreeMap::new();
@@ -1018,7 +1019,7 @@ impl StatementExecutor {
             dim_map.insert(key.clone(), Arc::new(val));
         }
 
-        let cost_basis = self.storage.deplete_lots_at(
+        let sale = self.storage.deplete_with_allocations(
             &context.entity_id,
             &sell.account,
             Some(date),
@@ -1026,47 +1027,54 @@ impl StatementExecutor {
             &sell.method,
             &dim_map,
         )?;
-        let gain_or_loss = add_amount(proceeds, -cost_basis)?;
-
-        let mut entries = vec![
-            LedgerEntryCommand::Debit {
-                account_id: sell.proceeds_account.clone(),
-                amount: proceeds,
-                units: None,
-            },
-            LedgerEntryCommand::Credit {
-                account_id: sell.account.clone(),
-                amount: cost_basis,
-                units: None, // lots already depleted by sell
-            },
-        ];
-
-        if gain_or_loss > dec!(0) {
-            entries.push(LedgerEntryCommand::Credit {
-                account_id: sell.gain_loss_account.clone(),
-                amount: gain_or_loss,
-                units: None,
-            });
-        } else if gain_or_loss < dec!(0) {
-            entries.push(LedgerEntryCommand::Debit {
-                account_id: sell.gain_loss_account.clone(),
-                amount: gain_or_loss.abs(),
-                units: None,
-            });
-        }
-
-        let command = CreateJournalCommand {
-            date,
-            description,
-            amount: proceeds,
-            dimensions: dim_map,
-            ledger_entries: entries,
-        };
-
-        self.storage.create_journal(&context.entity_id, &command)?;
-
+        // The filter selects lots. Post the cash, carrying cost and gain
+        // to the exact dimensions of each consumed group, including any
+        // additional dimensions the filter did not specify.
         let mut result = ExecutionResult::new();
-        result.journals_created += 1;
+        for portion in sale.portions {
+            let proceeds = multiply_amount(portion.units, price)?;
+            let cost_basis = portion.cost;
+            let gain_or_loss = add_amount(proceeds, -cost_basis)?;
+
+            let mut entries = vec![
+                LedgerEntryCommand::Debit {
+                    account_id: sell.proceeds_account.clone(),
+                    amount: proceeds,
+                    units: None,
+                },
+                LedgerEntryCommand::Credit {
+                    account_id: sell.account.clone(),
+                    amount: cost_basis,
+                    units: None, // lots already depleted by sell
+                },
+            ];
+
+            if gain_or_loss > dec!(0) {
+                entries.push(LedgerEntryCommand::Credit {
+                    account_id: sell.gain_loss_account.clone(),
+                    amount: gain_or_loss,
+                    units: None,
+                });
+            } else if gain_or_loss < dec!(0) {
+                entries.push(LedgerEntryCommand::Debit {
+                    account_id: sell.gain_loss_account.clone(),
+                    amount: gain_or_loss.abs(),
+                    units: None,
+                });
+            }
+
+            let command = CreateJournalCommand {
+                date,
+                description: description.clone(),
+                amount: proceeds,
+                dimensions: portion.dimensions,
+                ledger_entries: entries,
+            };
+
+            self.storage.create_journal(&context.entity_id, &command)?;
+
+            result.journals_created += 1;
+        }
         Ok(result)
     }
 

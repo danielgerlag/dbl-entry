@@ -37,11 +37,13 @@ For 0.06 over ten equal periods, the installments in cents are 1, 0, 1, 0, 1, 1,
 
 ## Inventory
 
-Acquisitions and removals use positive quantities. Match the entity, account and requested dimensions first. A parent path includes its descendants. Exclude future acquisitions. FIFO uses acquisition date then insertion order for ties. LIFO reverses both. An ordinary unit credit uses FIFO. A sale cannot exceed matching holdings.
+Acquisitions and removals use positive quantities. Match the entity, account and requested dimensions first. A parent path includes its descendants. Exclude future acquisitions. FIFO uses acquisition date then insertion order for ties. LIFO reverses both. A sale cannot exceed matching holdings.
+
+An ordinary unit credit uses FIFO. Its amount must equal the carrying cost removed, and its dimensions must match each consumed lot exactly. Use `SELL` to record a gain or loss or to sell across multiple dimension sets. A sale posts one journal per distinct set of consumed dimensions, even when the filter selects a parent or omits some dimensions. Each journal records that group's proceeds, cost and gain or loss. The whole sale commits or rolls back together.
 
 Average cost uses the total remaining carrying amount divided by total remaining units. A partial sale allocates quantities and cost proportionally across eligible lots using cumulative targets. The final sale takes all remaining basis. Gain equals proceeds less the carrying amount removed. Splits scale units by the exact ratio and preserve total carrying amount. A displayed per-unit quotient may recur, so multiplying it back need not recover the original cost.
 
-Same-day changes apply in posting order. Historical reads include all posted changes for that date. A backdated change that would rewrite a later matching lot mutation is rejected. Databases upgraded after lot history was introduced cannot recover earlier states already discarded.
+Same-day changes apply in posting order. Historical reads include all posted changes for that date. A backdated change that would rewrite a later matching lot mutation is rejected. A purchase cannot precede a recorded sale, unit credit or split that changed lots in the same entity and account. This check covers the whole account because past lot changes do not record the scope of their original filters. Later purchases alone do not prevent a backfill. Databases upgraded after lot history was introduced cannot recover earlier states already discarded.
 
 The shared examples in `tests/periods`, `tests/lot_costs` and `tests/inventory` run against each storage backend.
 

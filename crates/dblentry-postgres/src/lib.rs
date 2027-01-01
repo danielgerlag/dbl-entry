@@ -529,6 +529,19 @@ impl StorageBackend for PostgresStorage {
                     cost: amount,
                     price: cost_per_unit,
                 }) => {
+                    let later: bool = client
+                        .query_one(
+                            "SELECT EXISTS(SELECT 1 FROM lots l JOIN lot_history h ON h.lot_id=l.id
+                          WHERE l.entity_id=$1 AND l.account_id=$2 AND h.changed_on > $3)",
+                            &[&entity_id, &account_id.as_ref(), &date_str],
+                        )
+                        .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+                        .get(0);
+                    if later {
+                        return Err(StorageError::Other(
+                            "Cannot backdate a purchase across a later lot change".into(),
+                        ));
+                    }
                     let units_str = unit_count.to_string();
                     let cpu_str = cost_per_unit.to_string();
                     let lot_row = client
@@ -551,8 +564,12 @@ impl StorageBackend for PostgresStorage {
                             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                     }
                 }
-                Some(LotAction::Deplete { units, method }) => {
-                    inventory::deplete_selected(
+                Some(LotAction::Deplete {
+                    units,
+                    method,
+                    amount,
+                }) => {
+                    let sale = inventory::deplete_selected(
                         &mut client,
                         entity_id,
                         account_id,
@@ -561,6 +578,7 @@ impl StorageBackend for PostgresStorage {
                         &method,
                         &command.dimensions,
                     )?;
+                    sale.validate_credit(amount, &command.dimensions)?;
                 }
             }
         }
@@ -1004,7 +1022,7 @@ impl StorageBackend for PostgresStorage {
         self.deplete_lots_at(entity_id, account_id, None, units, method, dimensions)
     }
 
-    fn deplete_lots_at(
+    fn deplete_with_allocations(
         &self,
         entity_id: &str,
         account_id: &str,
@@ -1012,10 +1030,12 @@ impl StorageBackend for PostgresStorage {
         units: Decimal,
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-    ) -> Result<Decimal, StorageError> {
+    ) -> Result<dblentry_core::depletion::Sale, StorageError> {
         if self.pool.pinned().is_none() {
             return self.standalone(|| {
-                self.deplete_lots_at(entity_id, account_id, date, units, method, dimensions)
+                self.deplete_with_allocations(
+                    entity_id, account_id, date, units, method, dimensions,
+                )
             });
         }
         // Take the entity lock in a separate statement. At READ COMMITTED

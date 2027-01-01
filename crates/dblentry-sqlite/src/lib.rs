@@ -509,6 +509,19 @@ impl StorageBackend for SqliteStorage {
                     cost: amount,
                     price: cost_per_unit,
                 }) => {
+                    let later: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM lots l JOIN lot_history h ON h.lot_id=l.id
+                          WHERE l.entity_id=?1 AND l.account_id=?2 AND h.changed_on > ?3)",
+                            params![entity_id, account_id.as_ref(), date_str],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                    if later {
+                        return Err(StorageError::Other(
+                            "Cannot backdate a purchase across a later lot change".into(),
+                        ));
+                    }
                     conn.execute(
                         "INSERT INTO lots (account_id, date, units_remaining, cost_per_unit, journal_id, entity_id, remaining_cost) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         params![account_id.as_ref(), date_str, unit_count.to_string(), cost_per_unit.to_string(), jid, entity_id, amount.to_string()],
@@ -523,8 +536,12 @@ impl StorageBackend for SqliteStorage {
                         ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                     }
                 }
-                Some(LotAction::Deplete { units, method }) => {
-                    inventory::deplete_selected(
+                Some(LotAction::Deplete {
+                    units,
+                    method,
+                    amount,
+                }) => {
+                    let sale = inventory::deplete_selected(
                         &conn,
                         entity_id,
                         account_id,
@@ -533,6 +550,7 @@ impl StorageBackend for SqliteStorage {
                         &method,
                         &command.dimensions,
                     )?;
+                    sale.validate_credit(amount, &command.dimensions)?;
                 }
             }
         }
@@ -1032,7 +1050,7 @@ impl StorageBackend for SqliteStorage {
         self.deplete_lots_at(entity_id, account_id, None, units, method, dimensions)
     }
 
-    fn deplete_lots_at(
+    fn deplete_with_allocations(
         &self,
         entity_id: &str,
         account_id: &str,
@@ -1040,7 +1058,7 @@ impl StorageBackend for SqliteStorage {
         units: Decimal,
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-    ) -> Result<Decimal, StorageError> {
+    ) -> Result<dblentry_core::depletion::Sale, StorageError> {
         let _session = self.session.lock();
         let mut connection = self.conn.lock().unwrap();
         let tx = connection

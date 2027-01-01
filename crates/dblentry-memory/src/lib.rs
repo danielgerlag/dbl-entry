@@ -1,6 +1,6 @@
 use dblentry_core::decimal::SplitRatio;
 use dblentry_core::decimal::{add_amount, ExactSum};
-use dblentry_core::depletion::Holding;
+use dblentry_core::depletion::{Holding, Sale};
 use dblentry_core::models::write::LotAction;
 use dblentry_core::transactions::SessionLock;
 use std::{
@@ -210,21 +210,33 @@ impl StorageBackend for InMemoryStorage {
                 };
                 let edits = staged.entry(account_id.clone()).or_default();
                 match action {
-                    LotAction::Purchase { units, price, cost } => edits.purchases.push(LotItem {
-                        date: command.date,
+                    LotAction::Purchase { units, price, cost } => {
+                        if lots.last_change.is_some_and(|day| day > command.date) {
+                            return Err(StorageError::Other(
+                                "Cannot backdate a purchase across a later lot change".into(),
+                            ));
+                        }
+                        edits.purchases.push(LotItem {
+                            date: command.date,
+                            units,
+                            cost_per_unit: price,
+                            total_cost: cost,
+                            dimensions: command.dimensions.clone(),
+                        });
+                    }
+                    LotAction::Deplete {
                         units,
-                        cost_per_unit: price,
-                        total_cost: cost,
-                        dimensions: command.dimensions.clone(),
-                    }),
-                    LotAction::Deplete { units, method } => {
-                        edits.deplete(
+                        method,
+                        amount,
+                    } => {
+                        let sale = edits.deplete(
                             lots,
                             Some(command.date),
                             units,
                             &method,
                             &command.dimensions,
                         )?;
+                        sale.validate_credit(amount, &command.dimensions)?;
                     }
                 }
             }
@@ -573,7 +585,7 @@ impl StorageBackend for InMemoryStorage {
         self.deplete_lots_at(entity_id, account_id, None, units, method, dimensions)
     }
 
-    fn deplete_lots_at(
+    fn deplete_with_allocations(
         &self,
         entity_id: &str,
         account_id: &str,
@@ -581,7 +593,7 @@ impl StorageBackend for InMemoryStorage {
         units: Decimal,
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-    ) -> Result<Decimal, StorageError> {
+    ) -> Result<dblentry_core::depletion::Sale, StorageError> {
         for value in dimensions.values() {
             dblentry_core::dimensions::encode(value)?;
         }
@@ -979,7 +991,7 @@ impl LotEdits {
         units: Decimal,
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-    ) -> Result<Decimal, StorageError> {
+    ) -> Result<Sale, StorageError> {
         let mut lots = Vec::new();
         for (id, lot) in store.lots.iter().chain(&self.purchases).enumerate() {
             if date.is_some_and(|d| lot.date > d)
@@ -1002,8 +1014,19 @@ impl LotEdits {
             units,
             method,
         )?;
-        self.remaining.extend(sale.remaining);
-        Ok(sale.cost)
+        let result = sale.allocations(|&id| {
+            let lot = store
+                .lots
+                .get(id)
+                .unwrap_or_else(|| &self.purchases[id - store.lots.len()]);
+            Ok(lot.dimensions.clone())
+        })?;
+        self.remaining.extend(
+            sale.changes
+                .into_iter()
+                .map(|change| (change.id, change.remaining)),
+        );
+        Ok(result)
     }
 
     fn apply(self, store: &mut LotStoreData, date: Option<Date>) {
@@ -1021,6 +1044,7 @@ struct LotStoreData {
     lots: Vec<LotItem>,
     // State just before the first change to a lot on each effective date.
     history: BTreeMap<(usize, Date), LotItem>,
+    last_change: Option<Date>,
 }
 
 impl LotStoreData {
@@ -1028,11 +1052,13 @@ impl LotStoreData {
         Self {
             lots: Vec::new(),
             history: BTreeMap::new(),
+            last_change: None,
         }
     }
 
     fn remember(&mut self, id: usize, date: Option<Date>) {
         if let Some(day) = date {
+            self.last_change = self.last_change.max(Some(day));
             self.history
                 .entry((id, day))
                 .or_insert_with(|| self.lots[id].clone());

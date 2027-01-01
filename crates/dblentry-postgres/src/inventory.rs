@@ -200,12 +200,28 @@ pub(super) fn deplete_selected(
     units: Decimal,
     method: &CostMethod,
     dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-) -> Result<Decimal, StorageError> {
+) -> Result<dblentry_core::depletion::Sale, StorageError> {
     let lots = selected_lots(client, entity_id, account_id, date, dimensions)?;
     let sale = dblentry_core::depletion::plan(lots, units, method)?;
-    let ids: Vec<_> = sale.remaining.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<_> = sale.changes.iter().map(|change| change.id).collect();
+    let mut tags = BTreeMap::<i64, dblentry_core::depletion::Dimensions>::new();
+    for row in client
+        .query(
+            "SELECT lot_id,dimension_key,dimension_type,dimension_value
+            FROM lot_dimensions WHERE lot_id=ANY($1)",
+            &[&ids],
+        )
+        .map_err(db_error)?
+    {
+        let key: &str = row.get(1);
+        tags.entry(row.get(0))
+            .or_default()
+            .insert(key.into(), decode(row.get(2), row.get(3))?);
+    }
+    let result = sale.allocations(|id| Ok(tags.remove(id).unwrap_or_default()))?;
     remember(client, &ids, date)?;
-    for (id, holding) in sale.remaining {
+    for change in sale.changes {
+        let (id, holding) = (change.id, change.remaining);
         let cost = holding.cost.map(|value| value.to_string());
         let changed = client
             .execute(
@@ -217,5 +233,5 @@ pub(super) fn deplete_selected(
             return Err(StorageError::DatabaseError("Lot update failed".into()));
         }
     }
-    Ok(sale.cost)
+    Ok(result)
 }

@@ -245,13 +245,27 @@ pub trait StorageBackend: Send + Sync {
     }
     fn deplete_lots_at(
         &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Option<Date>,
+        units: Decimal,
+        method: &CostMethod,
+        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
+    ) -> Result<Decimal, StorageError> {
+        Ok(self
+            .deplete_with_allocations(entity_id, account_id, date, units, method, dimensions)?
+            .cost)
+    }
+    /// Keep the actual sold quantities, costs and dimensions for monetary postings.
+    fn deplete_with_allocations(
+        &self,
         _entity_id: &str,
         _account_id: &str,
         _date: Option<Date>,
         _units: Decimal,
         _method: &CostMethod,
         _dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-    ) -> Result<Decimal, StorageError> {
+    ) -> Result<crate::depletion::Sale, StorageError> {
         Err(StorageError::Other(
             "backend does not support dated inventory".into(),
         ))
