@@ -640,7 +640,9 @@ backend_test!(
 backend_test!(
     percentage_boolean_boundaries,
     |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
-        ctx.variables.insert("order".into(), DataValue::Int(5));
+        for id in ["order", "or", "and", "as"] {
+            ctx.variables.insert(id.into(), DataValue::Int(5));
+        }
         let rows = run_batch(
             exec,
             ctx,
@@ -648,7 +650,11 @@ backend_test!(
                  30% < 10% or 10% < 20% AS either,
                  30% > 10% and (10% > 20%) AS neither,
                  30% < 10% OR 10% > 20% AS none,
-                 17%5 AS rem, 17% order AS variable;",
+                 17%5 AS rem, 17% order AS variable,
+                 17% or > 0 AS positive, 17% and * 2 AS doubled,
+                 17% or AS named, 17%and AS compact,
+                 30% > 10% AND as > 0 AS keyword,
+                 17% or IN [2] AS member;",
         );
         let vars = &rows[0].variables;
         for (name, want) in [
@@ -660,6 +666,12 @@ backend_test!(
             assert_eq!(vars[name], DataValue::Bool(want), "{name}");
         }
         assert_eq!(vars["rem"], DataValue::Int(2));
-        assert_eq!(vars["variable"], DataValue::Int(2));
+        for id in ["variable", "named", "compact"] {
+            assert_eq!(vars[id], DataValue::Int(2), "{id}");
+        }
+        assert_eq!(vars["doubled"], DataValue::Int(4));
+        for id in ["positive", "keyword", "member"] {
+            assert_eq!(vars[id], DataValue::Bool(true), "{id}");
+        }
     }
 );

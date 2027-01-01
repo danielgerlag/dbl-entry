@@ -145,13 +145,21 @@ peg::parser! {
         rule percentage() -> Literal
             = p:$("-"? num()+ ("." num()+)?) "%" { Literal::Percentage(Arc::from(p)) }
 
+        // AND and OR can themselves be modulo operands. Only take them as
+        // operators when a right operand starts here. Match the first token
+        // rather than recursively parsing the rest of a Boolean chain.
+        rule logical_operand()
+            = !(kw_as() __+ ident() __* ("," / ";" / ![_]))
+              !(kw_in() __* "[" / kw_is() __+ (kw_not() __+)? kw_null() !alpha_num())
+              (alpha() / "-"? num() / "'" / "@" / "$" / "(" / "[")
+
         // Adjacent identifiers are operands (17%end). Whitespace alone
         // does not end an expression: recognize the following clause too.
         rule percentage_boundary()
             = __* ("," / ";" / ")" / "]" / "=" / "<" / ">" / "!=" / ![_])
             / __+ (kw_as() __+ ident()
                  / kw_in() __* "["
-                 / (kw_and() / kw_or()) !alpha_num() !(__* (kw_as() __+ / "," / ";" / ")" / "]" / ![_]))
+                 / (kw_and() / kw_or()) !alpha_num() __* logical_operand()
                  / (kw_debit() / kw_credit() / kw_proceeds()) __+ "@"
                  / kw_method() __+ cost_method()
                  / kw_description() __+
