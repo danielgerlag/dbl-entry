@@ -27,7 +27,9 @@ For each exact dimension value, carry in the opening principal. On each day from
 
 The historical keyword `CONTINUOUS` uses a discrete daily recurrence. It does not calculate an exponential return. For B = 100 over two days, simple interest at 0.1 earns 20. Daily compounding at an annual rate of 36.5 and the continuous mode at a daily rate of 0.1 each earn 21.
 
-Keep decimal precision during the recurrence. Round A once per dimension to two places, ties to even. Skip zero accruals and post the rest on the specified journal date.
+Round A once per dimension to two places, ties to even. Skip zero accruals and post the rest on the specified journal date. For example, a one-day simple accrual on 0.05 at 0.1000000000000000000000000001 is just above half a cent and posts 0.01.
+
+The engine keeps lower and upper bounds at 64 fractional places. A recurring division or compound product can widen the bounds. Both must round to the same cent. If they disagree, the scaled intermediate exceeds 512 bits, or the posting exceeds ledger precision, the script fails with `AMOUNT_PRECISION`.
 
 All journal expressions in one `ACCRUE` see the balances before that statement posts any group. This includes changes from earlier statements in the same script. Each group is evaluated and validated first. Journals then post in ascending order by dimension type tag and canonical value text, so the input order cannot change same-day statements. A failure in any group rolls back the entire accrual.
 
@@ -44,6 +46,8 @@ Each dimension key may occur only once in a `FOR` clause. Repeated keys reject t
 Ordinary journal entries on a unit account require a quantity and price. Post fees to a separate expense account. Both `PROCEEDS` and `GAIN_LOSS` must name existing accounts without unit tracking. Only the generated carrying-cost credit from `SELL` uses the lots already removed by the sale.
 
 Rust storage adapters should implement `StorageBackend::post_journal`, call `posting.details(self)` and use `posting.lot_action(leg)` for each unit account. Ordinary callers continue to use `create_journal`. Use `SaleCommand::execute` for atomic depletion and carrying-cost postings.
+
+A split requires an existing unit account. If no lots qualify on the date and dimension requested, the split succeeds without changing any holdings.
 
 Unrealized gain uses the units and total remaining cost of the same open lots at the requested date and dimensions. This calculation also applies to credit-normal accounts and historical books with monetary adjustments.
 

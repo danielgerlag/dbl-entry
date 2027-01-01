@@ -22,6 +22,8 @@ COMMIT;
 
 Use `ROLLBACK` to discard a block and continue the batch. A selected entity that already existed stays selected. If rollback removes the selected entity, explicitly issue `USE ENTITY` before the next read or write. Otherwise the batch fails with `ENTITY_NOT_FOUND`. Ending the script immediately after that rollback restores the previous selection.
 
+Successful script and batch responses count only journals that survive rollback. `statements_executed` still includes the discarded statements, and `GET` results inside a discarded block still reflect what the query saw at that point. Replaying an idempotency key returns the original receipt, including any counts stored by an older version.
+
 When upgrading SQLite or PostgreSQL, stop older writers first. Earlier versions could leave accounts or rates under a name with no corresponding entity. Creating a book with such a name returns `ENTITY_ALREADY_EXISTS` to keep historical data isolated. Reconcile those records before reusing the name.
 
 ```sql

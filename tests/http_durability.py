@@ -241,6 +241,8 @@ def check_statuses(port, entity):
     for fql, status in [
         ("INVALID COMMAND;", 400), ("GET missing_function() AS result;", 400),
         ("GET balance(@absent,2024-01-01) AS result;", 404),
+        ("SPLIT @absent 2 FOR 1 2024-01-01;", 404),
+        ("SPLIT @bank 2 FOR 1 2024-01-01;", 422),
         ("CREATE ACCOUNT @bank ASSET;", 409), (f"CREATE ENTITY '{entity}';", 409),
         (POST.replace("CREDIT @equity", "CREDIT @equity 9.99"), 422),
     ]:
@@ -261,8 +263,10 @@ def check_batches(port, entity, phase, directory):
     for atomic in (True, False):
         key = entity + str(atomic)
         receipt = directory / (key + ".json")
-        payload = (batch(use, POST, balance) if atomic else
-                   batch(use + POST, use + FAILED_BATCH, "INVALID;", use + balance, transaction=False))
+        # The atomic transaction spans entries. Partial batches isolate each script.
+        payload = (batch(use, "BEGIN;", POST, "ROLLBACK;", POST, balance) if atomic else
+                   batch(use + "BEGIN;" + POST + "ROLLBACK;" + POST,
+                         use + FAILED_BATCH, "INVALID;", use + balance, transaction=False))
         if phase == "write":
             check_http(port, BATCH, batch(use, FAILED_BATCH), 404, key)
             data = check_http(port, BATCH, payload, 200, key)
