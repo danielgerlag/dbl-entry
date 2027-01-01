@@ -1,3 +1,4 @@
+use dblentry_core::decimal::SplitRatio;
 use dblentry_core::transactions::{SessionLock, SqlTransactions};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -24,14 +25,21 @@ use dblentry_core::{
 // accumulator and the value returned to the caller in decimal form.
 struct DecimalSum;
 
+fn user_error(error: StorageError) -> rusqlite::Error {
+    rusqlite::Error::UserFunctionError(Box::new(error))
+}
+
+fn read_decimal(ctx: &Context<'_>, idx: usize) -> rusqlite::Result<Decimal> {
+    decimal_value(&ctx.get::<String>(idx)?).map_err(user_error)
+}
+
 impl Aggregate<ExactSum, String> for DecimalSum {
     fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<ExactSum> {
         Ok(ExactSum::default())
     }
 
     fn step(&self, ctx: &mut Context<'_>, sum: &mut ExactSum) -> rusqlite::Result<()> {
-        let amount = decimal_value(&ctx.get::<String>(0)?)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        let amount = read_decimal(ctx, 0)?;
         sum.push(amount);
         Ok(())
     }
@@ -41,7 +49,7 @@ impl Aggregate<ExactSum, String> for DecimalSum {
         sum.unwrap_or_default()
             .finish()
             .map(|value| value.to_string())
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+            .map_err(user_error)
     }
 }
 
@@ -62,6 +70,25 @@ impl SqliteStorage {
 
         conn.create_aggregate_function("decimal_sum", 1, FunctionFlags::SQLITE_UTF8, DecimalSum)
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+
+        let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+        conn.create_scalar_function("decimal_positive", 1, flags, |ctx| {
+            Ok(read_decimal(ctx, 0)? > Decimal::ZERO)
+        })
+        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        // A single UPDATE is atomic, including when one lot cannot be scaled.
+        conn.create_scalar_function("split_value", 4, flags, |ctx| {
+            let ratio = SplitRatio::new(read_decimal(ctx, 1)?, read_decimal(ctx, 2)?)
+                .map_err(user_error)?;
+            let value = read_decimal(ctx, 0)?;
+            let result = if ctx.get::<bool>(3)? {
+                ratio.units(value)
+            } else {
+                ratio.price(value)
+            };
+            result.map(|v| v.to_string()).map_err(user_error)
+        })
+        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
@@ -495,7 +522,7 @@ impl StorageBackend for SqliteStorage {
                     let mut lot_rows: Vec<(i64, String)> = Vec::new();
                     {
                         let mut stmt = conn.prepare(
-                            "SELECT id, units_remaining FROM lots WHERE entity_id = ?1 AND account_id = ?2 AND CAST(units_remaining AS REAL) > 0 ORDER BY date ASC"
+                            "SELECT id, units_remaining FROM lots WHERE entity_id = ?1 AND account_id = ?2 AND decimal_positive(units_remaining) ORDER BY date ASC"
                         ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                         let rows = stmt
                             .query_map(params![entity_id, account_id.as_ref()], |row| {
@@ -919,7 +946,7 @@ impl StorageBackend for SqliteStorage {
                 let dim_val_str = data_value_to_str(dim_val);
                 let mut stmt = conn.prepare(
                     "SELECT l.id, l.date, l.units_remaining, l.cost_per_unit FROM lots l
-                     WHERE l.entity_id = ?1 AND l.account_id = ?2 AND CAST(l.units_remaining AS REAL) > 0
+                     WHERE l.entity_id = ?1 AND l.account_id = ?2 AND decimal_positive(l.units_remaining)
                        AND EXISTS (
                          SELECT 1 FROM lot_dimensions ld
                          WHERE ld.lot_id = l.id AND ld.dimension_key = ?3
@@ -946,7 +973,7 @@ impl StorageBackend for SqliteStorage {
             None => {
                 let mut stmt = conn.prepare(
                     "SELECT l.id, l.date, l.units_remaining, l.cost_per_unit FROM lots l
-                     WHERE l.entity_id = ?1 AND l.account_id = ?2 AND CAST(l.units_remaining AS REAL) > 0
+                     WHERE l.entity_id = ?1 AND l.account_id = ?2 AND decimal_positive(l.units_remaining)
                      ORDER BY l.date ASC"
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 let rows = stmt
@@ -1012,8 +1039,8 @@ impl StorageBackend for SqliteStorage {
             Some((dim_key, dim_val)) => {
                 let dim_val_str = data_value_to_str(dim_val);
                 conn.query_row(
-                    "SELECT CAST(COALESCE(SUM(CAST(l.units_remaining AS REAL)), 0) AS TEXT) FROM lots l
-                     WHERE l.entity_id = ?1 AND l.account_id = ?2 AND CAST(l.units_remaining AS REAL) > 0
+                    "SELECT decimal_sum(l.units_remaining) FROM lots l
+                     WHERE l.entity_id = ?1 AND l.account_id = ?2 AND decimal_positive(l.units_remaining)
                        AND EXISTS (
                          SELECT 1 FROM lot_dimensions ld
                          WHERE ld.lot_id = l.id AND ld.dimension_key = ?3
@@ -1025,16 +1052,15 @@ impl StorageBackend for SqliteStorage {
             }
             None => {
                 conn.query_row(
-                    "SELECT CAST(COALESCE(SUM(CAST(l.units_remaining AS REAL)), 0) AS TEXT) FROM lots l
-                     WHERE l.entity_id = ?1 AND l.account_id = ?2 AND CAST(l.units_remaining AS REAL) > 0",
+                    "SELECT decimal_sum(l.units_remaining) FROM lots l
+                     WHERE l.entity_id = ?1 AND l.account_id = ?2 AND decimal_positive(l.units_remaining)",
                     params![entity_id, account_id],
                     |row| row.get(0),
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?
             }
         };
 
-        Decimal::from_str(&total_str)
-            .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))
+        decimal_value(&total_str)
     }
 
     fn deplete_lots(
@@ -1059,7 +1085,7 @@ impl StorageBackend for SqliteStorage {
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT id, units_remaining, cost_per_unit FROM lots
-                 WHERE entity_id = ?1 AND account_id = ?2 AND CAST(units_remaining AS REAL) > 0
+                 WHERE entity_id = ?1 AND account_id = ?2 AND decimal_positive(units_remaining)
                  ORDER BY date {order}"
                 ))
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
@@ -1083,7 +1109,7 @@ impl StorageBackend for SqliteStorage {
 
             let query = format!(
                 "SELECT id, units_remaining, cost_per_unit FROM lots
-                 WHERE entity_id = ?1 AND account_id = ?2 AND CAST(units_remaining AS REAL) > 0
+                 WHERE entity_id = ?1 AND account_id = ?2 AND decimal_positive(units_remaining)
                    AND {}
                  ORDER BY date {order}",
                 dim_conditions.join(" AND ")
@@ -1208,35 +1234,45 @@ impl StorageBackend for SqliteStorage {
         new_per_old: Decimal,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
+        self.split_lots_by_ratio(entity_id, account_id, new_per_old, Decimal::ONE, dimension)
+    }
+
+    fn split_lots_by_ratio(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        new_units: Decimal,
+        old_units: Decimal,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError> {
+        SplitRatio::new(new_units, old_units)?;
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
 
-        match dimension {
-            Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
-                conn.execute(
-                    "UPDATE lots SET
-                        units_remaining = CAST(CAST(units_remaining AS REAL) * CAST(?3 AS REAL) AS TEXT),
-                        cost_per_unit = CAST(CAST(cost_per_unit AS REAL) / CAST(?3 AS REAL) AS TEXT)
-                     WHERE entity_id = ?1 AND account_id = ?2 AND CAST(units_remaining AS REAL) > 0
-                       AND EXISTS (
-                         SELECT 1 FROM lot_dimensions ld
-                         WHERE ld.lot_id = lots.id AND ld.dimension_key = ?4
-                           AND (ld.dimension_value = ?5 OR ld.dimension_value LIKE ?6 || '/%' ESCAPE '\\')
-                       )",
-                    params![entity_id, account_id, new_per_old.to_string(), dim_key.as_ref(), dim_val_str, escape_like(&dim_val_str)],
-                ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            }
-            None => {
-                conn.execute(
-                    "UPDATE lots SET
-                        units_remaining = CAST(CAST(units_remaining AS REAL) * CAST(?3 AS REAL) AS TEXT),
-                        cost_per_unit = CAST(CAST(cost_per_unit AS REAL) / CAST(?3 AS REAL) AS TEXT)
-                     WHERE entity_id = ?1 AND account_id = ?2 AND CAST(units_remaining AS REAL) > 0",
-                    params![entity_id, account_id, new_per_old.to_string()],
-                ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            }
-        }
+        let (key, value) = dimension
+            .map(|(key, value)| (Some(key.as_ref()), data_value_to_str(value)))
+            .unwrap_or_default();
+        conn.execute(
+            "UPDATE lots SET
+                units_remaining = split_value(units_remaining, ?3, ?4, 1),
+                cost_per_unit = split_value(cost_per_unit, ?3, ?4, 0)
+             WHERE entity_id = ?1 AND account_id = ?2 AND decimal_positive(units_remaining)
+               AND (?5 IS NULL OR EXISTS (
+                 SELECT 1 FROM lot_dimensions ld
+                 WHERE ld.lot_id = lots.id AND ld.dimension_key = ?5
+                   AND (ld.dimension_value = ?6 OR ld.dimension_value LIKE ?7 || '/%' ESCAPE '\\')
+               ))",
+            params![
+                entity_id,
+                account_id,
+                new_units.to_string(),
+                old_units.to_string(),
+                key,
+                value,
+                escape_like(&value)
+            ],
+        )
+        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         Ok(())
     }

@@ -127,6 +127,28 @@ impl StatementExecutor {
         context: &mut ExecutionContext,
         statement: &Statement,
     ) -> Result<ExecutionResult, EvaluationError> {
+        // SELL depletes lots before validating the gain and posting its journal.
+        // Standalone calls need the same rollback boundary as a complete script.
+        if matches!(statement, Statement::Sell(_)) {
+            let mut sale_context = context.clone();
+            // Keep an explicit caller transaction intact. The storage backend
+            // opens a savepoint for this one-statement script when needed.
+            sale_context.transaction_id = None;
+            let results =
+                self.execute_script(&mut sale_context, std::slice::from_ref(statement))?;
+            return Ok(results
+                .into_iter()
+                .next()
+                .expect("one result per statement"));
+        }
+        self.execute_statement(context, statement)
+    }
+
+    fn execute_statement(
+        &self,
+        context: &mut ExecutionContext,
+        statement: &Statement,
+    ) -> Result<ExecutionResult, EvaluationError> {
         Ok(match statement {
             Statement::Create(c) => match c {
                 CreateCommand::Account(a) => self.create_account(context, a)?,
@@ -222,7 +244,7 @@ impl StatementExecutor {
         };
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            results.push(self.execute(&mut script.context, statement)?);
+            results.push(self.execute_statement(&mut script.context, statement)?);
         }
         if script.context.transaction_id.is_some() {
             return Err(EvaluationError::General(
@@ -755,7 +777,7 @@ impl StatementExecutor {
             _ => return Err(EvaluationError::InvalidType),
         };
 
-        let proceeds = units * price;
+        let proceeds = multiply_amount(units, price)?;
 
         // Evaluate dimensions for the SELL
         let mut dim_map = BTreeMap::new();
@@ -773,7 +795,7 @@ impl StatementExecutor {
             &sell.method,
             &dim_map,
         )?;
-        let gain_or_loss = proceeds - cost_basis;
+        let gain_or_loss = add_amount(proceeds, -cost_basis)?;
 
         let mut entries = vec![
             LedgerEntryCommand::Debit {
@@ -846,9 +868,18 @@ impl StatementExecutor {
             return Err(EvaluationError::DivideByZero);
         }
 
-        let ratio = new_units / old_units;
-        self.storage
-            .split_lots(&context.entity_id, &split.account, ratio, None)?;
+        if new_units <= Decimal::ZERO || old_units <= Decimal::ZERO {
+            return Err(EvaluationError::InvalidArgument(
+                "split quantities must be positive".into(),
+            ));
+        }
+        self.storage.split_lots_by_ratio(
+            &context.entity_id,
+            &split.account,
+            new_units,
+            old_units,
+            None,
+        )?;
 
         Ok(ExecutionResult::new())
     }

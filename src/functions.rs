@@ -1,3 +1,4 @@
+use dblentry_core::decimal::{add_amount, multiply_amount};
 use std::{ops::Bound, sync::Arc};
 
 use rust_decimal::Decimal;
@@ -289,7 +290,7 @@ impl ScalarFunction for Convert {
         let rate = self
             .storage
             .get_rate(context.get_entity_id(), &rate_id, date)?;
-        Ok(DataValue::Money(amount * rate))
+        Ok(DataValue::Money(multiply_amount(amount, rate)?))
     }
 }
 
@@ -499,7 +500,7 @@ impl ScalarFunction for MarketValue {
             .storage
             .get_rate(context.get_entity_id(), &rate_id, date)?;
 
-        Ok(DataValue::Money(units * rate))
+        Ok(DataValue::Money(multiply_amount(units, rate)?))
     }
 }
 
@@ -546,12 +547,12 @@ impl ScalarFunction for UnrealizedGain {
         let rate = self
             .storage
             .get_rate(context.get_entity_id(), &rate_id, date)?;
-        let market_value = units * rate;
+        let market_value = multiply_amount(units, rate)?;
         let cost_basis =
             self.storage
                 .get_balance(context.get_entity_id(), account_id, date, dim.as_ref())?;
 
-        Ok(DataValue::Money(market_value - cost_basis))
+        Ok(DataValue::Money(add_amount(market_value, -cost_basis)?))
     }
 }
 

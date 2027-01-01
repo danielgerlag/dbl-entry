@@ -140,6 +140,19 @@ pub trait StorageBackend: Send + Sync {
         new_per_old: Decimal,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError>;
+    /// Backends with access to individual lots should scale before dividing.
+    /// Preserve compatibility with stores implementing only split_lots.
+    fn split_lots_by_ratio(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        new_units: Decimal,
+        old_units: Decimal,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError> {
+        let ratio = crate::decimal::SplitRatio::new(new_units, old_units)?;
+        self.split_lots(entity_id, account_id, ratio.units(Decimal::ONE)?, dimension)
+    }
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>>;
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool;
 }

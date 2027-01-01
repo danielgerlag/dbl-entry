@@ -55,3 +55,45 @@ pub fn multiply_amount(a: Decimal, b: Decimal) -> Result<Decimal, StorageError> 
         .filter(|product| wide(*product) == wide(a) * wide(b))
         .ok_or_else(precision_error)
 }
+
+/// Do not round the split ratio before scaling each lot (3 * (1 / 3) != 1).
+#[derive(Clone, Copy)]
+pub struct SplitRatio {
+    new: Decimal,
+    old: Decimal,
+}
+
+impl SplitRatio {
+    pub fn new(new: Decimal, old: Decimal) -> Result<Self, StorageError> {
+        if new <= Decimal::ZERO || old <= Decimal::ZERO {
+            return Err(StorageError::Other(
+                "split quantities must be positive".into(),
+            ));
+        }
+        Ok(Self { new, old })
+    }
+
+    pub fn units(self, units: Decimal) -> Result<Decimal, StorageError> {
+        let numerator = wide(units) * wide(self.new);
+        let result = decimal_value(&(&numerator / wide(self.old)).normalized().to_plain_string())?;
+        if wide(result) * wide(self.old) != numerator {
+            return Err(precision_error());
+        }
+        Ok(result)
+    }
+
+    pub fn price(self, price: Decimal) -> Result<Decimal, StorageError> {
+        // Per-unit prices can recur (e.g. 100 / 3). Round only the final
+        // quotient to Decimal precision, never a nonzero cost down to zero.
+        let quotient = wide(price) * wide(self.old) / wide(self.new);
+        let result: Decimal = quotient
+            .normalized()
+            .to_plain_string()
+            .parse()
+            .map_err(|_| precision_error())?;
+        if !price.is_zero() && result.is_zero() {
+            return Err(precision_error());
+        }
+        Ok(result)
+    }
+}

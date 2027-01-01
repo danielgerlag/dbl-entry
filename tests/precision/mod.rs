@@ -107,3 +107,206 @@ backend_test!(
         );
     }
 );
+
+const FUND: &str =
+    "CREATE RATE Price; CREATE ACCOUNT @fund ASSET UNITS 'Price'; CREATE ACCOUNT @cash ASSET;";
+
+backend_test!(
+    fractional_unit_totals,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let result = run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE JOURNAL 2024-01-01, 10000000000000, 'Large' FOR Desk='US/West'
+                DEBIT @fund 10000000000000 UNITS AT 1, CREDIT @cash;
+            CREATE JOURNAL 2024-01-02, 0.01, 'Fraction' FOR Desk='US/West'
+                DEBIT @fund 0.01 UNITS AT 1, CREDIT @cash;
+            GET units(@fund, 2024-01-03) AS total,
+                units(@fund, 2024-01-03, Desk='US') AS filtered;"
+            ),
+        );
+        for key in ["total", "filtered"] {
+            assert_money(
+                &result.last().unwrap().variables[key],
+                "10000000000000.01",
+                key,
+            );
+        }
+    }
+);
+
+backend_test!(
+    exact_lot_splits,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let result = run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE JOURNAL 2024-01-01, 30000000000000.03, 'Purchase'
+                DEBIT @fund 3 UNITS AT 10000000000000.01, CREDIT @cash;
+            SPLIT @fund 1 FOR 3 2024-01-02;
+            GET units(@fund, 2024-01-02) AS remaining, lots(@fund, 2024-01-02) AS merged;
+            SPLIT @fund 3 FOR 1 2024-01-03;
+            GET lots(@fund, 2024-01-03) AS original;"
+            ),
+        );
+        let merged = &result[result.len() - 3].variables;
+        assert_money(&merged["remaining"], "1", "three units consolidate to one");
+        for (value, price) in [
+            (&merged["merged"], "30000000000000.03"),
+            (
+                &result.last().unwrap().variables["original"],
+                "10000000000000.01",
+            ),
+        ] {
+            let DataValue::Lots(lots) = value else {
+                panic!("expected lots")
+            };
+            assert_eq!(lots.len(), 1);
+            assert_money(&DataValue::Money(lots[0].cost_per_unit), price, "price");
+            assert_money(
+                &DataValue::Money(lots[0].total_cost),
+                "30000000000000.03",
+                "total cost",
+            );
+        }
+    }
+);
+
+backend_test!(
+    split_errors_leave_all_lots_unchanged,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE JOURNAL 2024-01-01, 9, 'First' DEBIT @fund 3 UNITS AT 3, CREDIT @cash;
+            CREATE JOURNAL 2024-01-02, 1, 'Second' DEBIT @fund 1 UNITS AT 1, CREDIT @cash;"
+            ),
+        );
+        // Exercise standalone storage calls too. Only the second lot needs a
+        // recurring unit quantity, so the first must not be partially updated.
+        for ratio in ["1 FOR 3", "0 FOR 1", "1 FOR 0", "1 FOR -2"] {
+            let split = lexer::parse(&format!("SPLIT @fund {ratio} 2024-01-03")).unwrap();
+            assert!(exec.execute(ctx, &split[0]).is_err(), "{ratio}");
+            let current = run_batch(exec, ctx, "GET lots(@fund, 2024-01-03) AS holdings");
+            let DataValue::Lots(lots) = &current[0].variables["holdings"] else {
+                panic!("expected lots")
+            };
+            assert_eq!(lots.len(), 2);
+            assert_eq!((lots[0].units, lots[0].cost_per_unit), (3.into(), 3.into()));
+            assert_eq!((lots[1].units, lots[1].cost_per_unit), (1.into(), 1.into()));
+        }
+        let valid = run_batch(
+            exec,
+            ctx,
+            "SPLIT @fund 3 FOR 1 2024-01-04;
+            GET units(@fund, 2024-01-04) AS total",
+        );
+        assert_money(
+            &valid[1].variables["total"],
+            "12",
+            "valid split after errors",
+        );
+    }
+);
+
+backend_test!(
+    inexact_unit_products_fail_before_depletion,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let tiny = "0.0000000000000000000000000001";
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE ACCOUNT @gain INCOME;
+            SET RATE Price 0.1 2024-01-01;
+            CREATE JOURNAL 2024-01-01, {tiny}, 'Buy'
+                DEBIT @fund {tiny} UNITS AT 1, CREDIT @cash;"
+            ),
+        );
+        for function in [
+            "market_value(@fund",
+            "unrealized_gain(@fund",
+            &format!("convert({tiny}, 'Price'"),
+        ] {
+            must_reject(exec, ctx, &format!("GET {function}, 2024-01-02) AS value"));
+        }
+        must_reject(
+            exec,
+            ctx,
+            &format!(
+                "SELL {tiny} UNITS OF @fund AT 0.1 ON 2024-01-02
+            METHOD FIFO PROCEEDS @cash GAIN_LOSS @gain DESCRIPTION 'Too small';"
+            ),
+        );
+        let result = run_batch(exec, ctx, "GET units(@fund, 2024-01-03) AS remaining");
+        assert_money(&result[0].variables["remaining"], tiny, "rejected sale");
+    }
+);
+
+backend_test!(
+    standalone_sale_rolls_back_depletion_on_error,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let tiny = "0.0000000000000000000000000001";
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{FUND}
+            CREATE ACCOUNT @gain INCOME;
+            CREATE JOURNAL 2024-01-01, {tiny}, 'Buy'
+                DEBIT @fund 1 UNITS AT {tiny}, CREDIT @cash;"
+            ),
+        );
+        let sale = |price: &str, cash: &str| {
+            lexer::parse(&format!(
+                "SELL 1 UNITS OF @fund AT {price} ON 2024-01-02
+             METHOD FIFO PROCEEDS @{cash} GAIN_LOSS @gain DESCRIPTION 'Sale';"
+            ))
+            .unwrap()
+            .remove(0)
+        };
+        for (price, cash, expected) in [
+            ("10", "cash", "precision"),
+            (tiny, "missing", "account not found"),
+        ] {
+            let error = exec.execute(ctx, &sale(price, cash)).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            let check = lexer::parse(
+                "GET units(@fund, 2024-01-03) AS remaining,
+                balance(@cash, 2024-01-03) AS cash, balance(@fund, 2024-01-03) AS basis",
+            )
+            .unwrap();
+            let result = exec.execute(ctx, &check[0]).unwrap();
+            assert_money(
+                &result.variables["remaining"],
+                "1",
+                "holding after failed sale",
+            );
+            assert_money(
+                &result.variables["cash"],
+                &format!("-{tiny}"),
+                "cash after failed sale",
+            );
+            assert_money(&result.variables["basis"], tiny, "basis after failed sale");
+        }
+        exec.execute(ctx, &lexer::parse("BEGIN").unwrap()[0])
+            .unwrap();
+        let outer = ctx.transaction_id;
+        assert!(exec.execute(ctx, &sale("10", "cash")).is_err());
+        assert_eq!(ctx.transaction_id, outer);
+        exec.execute(ctx, &sale(tiny, "cash")).unwrap();
+        exec.execute(ctx, &lexer::parse("ROLLBACK").unwrap()[0])
+            .unwrap();
+        // Rolling back the caller's transaction restores the successfully sold lot.
+        exec.execute(ctx, &sale(tiny, "cash")).unwrap();
+        let result = run_batch(exec, ctx, "GET units(@fund, 2024-01-03) AS remaining");
+        assert_money(&result[0].variables["remaining"], "0", "successful retry");
+    }
+);
