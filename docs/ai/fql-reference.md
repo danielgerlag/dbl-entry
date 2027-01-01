@@ -249,8 +249,8 @@ ACCRUE @account FROM start_date TO end_date
 Interest includes balances carried into the period and applies each day’s activity before calculating that day’s interest. Each exact dimension value accrues separately, so a posting under `Acme/West` is counted once even when `Acme` also has a balance. Only nonzero amounts after rounding create journals.
 
 - Without `COMPOUND`, daily interest uses the posted balance times the rate. Accrued interest is excluded until posted.
-- `COMPOUND DAILY`: `daily = balance × rate / 365`
-- `COMPOUND CONTINUOUS`: `daily = balance × rate`
+- `COMPOUND DAILY`: `daily = (balance + accrued) × rate / 365`
+- `COMPOUND CONTINUOUS`: `daily = (balance + accrued) × rate` (discrete daily reinvestment)
 
 ```sql
 ACCRUE @loans FROM 2024-01-01 TO 2024-01-31

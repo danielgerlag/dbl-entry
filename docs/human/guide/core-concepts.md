@@ -111,8 +111,10 @@ This:
 | Method | Formula | Use Case |
 |--------|---------|----------|
 | *(none)* | `balance × rate` | Simple interest |
-| `COMPOUND DAILY` | `balance × rate / 365` | Standard daily compounding |
-| `COMPOUND CONTINUOUS` | `balance × rate` | Continuous compounding |
+| `COMPOUND DAILY` | `(balance + accrued) × rate / 365` | Standard daily compounding |
+| `COMPOUND CONTINUOUS` | `(balance + accrued) × rate` | Per-day rate, reinvested daily |
+
+See [Financial calculation conventions](../reference/calculations.md) for date boundaries, rounding and worked examples.
 
 ## Hierarchical Dimensions
 

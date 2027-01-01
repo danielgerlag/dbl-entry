@@ -170,3 +170,109 @@ backend_test!(
         }
     }
 );
+
+backend_test!(
+    period_report_never_sums_unrelated_history,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        // The opening balance cannot fit Decimal. Only the in-period postings matter.
+        let r = run_batch(exec, ctx, &format!("{BOOK}
+            CREATE JOURNAL 2023-12-01, 7000000000000000000000000000.0, 'before' DEBIT @cash, CREDIT @income;
+            CREATE JOURNAL 2023-12-02, 7.11, 'before' DEBIT @cash, CREDIT @income;
+            CREATE JOURNAL 2024-01-01, 0.01, 'today' DEBIT @cash, CREDIT @income;
+            GET income_statement(2024-01-01,2024-01-01) AS pnl;"));
+        let DataValue::TrialBalance(items) = &r.last().unwrap().variables["pnl"] else {
+            panic!()
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].account_id.as_ref(), "income");
+        assert_eq!(items[1].account_id.as_ref(), "NET_INCOME");
+        assert!(items.iter().all(|row| row.balance == Decimal::new(1, 2)));
+    }
+);
+
+backend_test!(
+    grouped_trial_balance_and_journal_sides,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let r = run_batch(exec, ctx, &format!("{BOOK}
+            CREATE ACCOUNT @loan LIABILITY; CREATE ACCOUNT @capital EQUITY; CREATE ACCOUNT @unused ASSET;
+            CREATE JOURNAL 2024-01-01, 9007199254740993.01, 'capital' DEBIT @cash, CREDIT @capital;
+            CREATE JOURNAL 2024-01-01, 3, 'loan' DEBIT @cash, CREDIT @loan;
+            CREATE JOURNAL 2024-01-01, 0.02, 'sale' DEBIT @cash, CREDIT @income;
+            CREATE JOURNAL 2024-01-01, 1, 'cost' CREDIT @cash, DEBIT @expense;
+            CREATE JOURNAL 2024-01-02, 7, 'future' DEBIT @unused, CREDIT @cash;
+            CREATE ENTITY 'other'; USE ENTITY 'other'; {BOOK}
+            CREATE JOURNAL 2024-01-01, 42, 'other' DEBIT @cash, CREDIT @income;
+            USE ENTITY 'default'; GET trial_balance(2024-01-01) AS tb;"));
+        let DataValue::TrialBalance(items) = &r.last().unwrap().variables["tb"] else {
+            panic!()
+        };
+        let expected = [
+            ("capital", "9007199254740993.01"),
+            ("cash", "9007199254740995.03"),
+            ("expense", "1"),
+            ("income", "0.02"),
+            ("loan", "3"),
+            ("unused", "0"),
+        ];
+        assert_eq!(items.len(), expected.len());
+        for (row, (id, amount)) in items.iter().zip(expected) {
+            assert_eq!(row.account_id.as_ref(), id);
+            assert_money(&DataValue::Money(row.balance), amount, id);
+        }
+    }
+);
+
+backend_test!(
+    purchase_quantities_are_positive,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec,ctx,"CREATE RATE Quote; CREATE ACCOUNT @fund ASSET UNITS 'Quote'; CREATE ACCOUNT @cash ASSET;");
+        for units in ["-1", "0"] {
+            let script = lexer::parse(&format!("CREATE JOURNAL 2024-01-01, {units}, 'invalid' DEBIT @fund {units} UNITS AT 1, CREDIT @cash;")).unwrap();
+            assert!(exec
+                .execute_script(ctx, &script)
+                .unwrap_err()
+                .to_string()
+                .contains("units must be positive"));
+        }
+        let r = run_batch(
+            exec,
+            ctx,
+            "GET units(@fund,2024-01-01) AS held, balance(@cash,2024-01-01) AS cash;",
+        );
+        for key in ["held", "cash"] {
+            assert_money(&r[0].variables[key], "0", key);
+        }
+    }
+);
+
+backend_test!(
+    accrual_conventions_include_both_days_and_round_once,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{BOOK} CREATE RATE R;
+            CREATE JOURNAL 2024-02-28, 100, 'start' FOR Client='A' DEBIT @cash, CREDIT @income;"
+            ),
+        );
+        for (mode, rate, expected) in [
+            ("", "0.1", "20"),
+            ("COMPOUND DAILY", "36.5", "21"),
+            ("COMPOUND CONTINUOUS", "0.1", "21"),
+            ("", "0.000025", "0"),
+        ] {
+            let r = run_batch(
+                exec,
+                ctx,
+                &format!(
+                    "SET RATE R {rate} 2024-02-28;
+                BEGIN; ACCRUE @cash FROM 2024-02-28 TO 2024-02-29 WITH RATE R {mode} BY Client
+                INTO JOURNAL 2024-03-01, 'interest' DEBIT @expense, CREDIT @income;
+                GET balance(@expense,2024-03-01) AS interest; ROLLBACK;"
+                ),
+            );
+            assert_money(&r[3].variables["interest"], expected, mode);
+        }
+    }
+);

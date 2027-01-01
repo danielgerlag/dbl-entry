@@ -1,4 +1,5 @@
 use dblentry_core::depletion::Holding;
+use dblentry_core::models::write::LotAction;
 mod inventory;
 mod receipts;
 use dblentry_core::decimal::SplitRatio;
@@ -484,29 +485,19 @@ impl StorageBackend for PostgresStorage {
         }
 
         for entry in &command.ledger_entries {
-            let (account_id, raw_amount) = match entry {
-                LedgerEntryCommand::Debit {
-                    account_id, amount, ..
-                } => (account_id, *amount),
-                LedgerEntryCommand::Credit {
-                    account_id, amount, ..
-                } => (account_id, -*amount),
-            };
-
+            let account_id = entry.account_id();
             let row = client
                 .query_opt(
-                    "SELECT account_type FROM accounts WHERE entity_id = $1 AND id = $2",
+                    "SELECT account_type, unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
                     &[&entity_id, &account_id.as_ref()],
                 )
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?
                 .ok_or_else(|| StorageError::AccountNotFound(account_id.to_string()))?;
 
             let acct_type_str: String = row.get(0);
+            let unit_rate_id: Option<String> = row.get(1);
             let acct_type = str_to_account_type(&acct_type_str);
-            let signed_amount = match acct_type {
-                AccountType::Asset | AccountType::Expense => raw_amount,
-                AccountType::Liability | AccountType::Equity | AccountType::Income => -raw_amount,
-            };
+            let signed_amount = entry.signed_amount(&acct_type);
 
             let amount_str = signed_amount.to_string();
             let le_row = client
@@ -536,30 +527,16 @@ impl StorageBackend for PostgresStorage {
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             }
 
-            // Handle lot creation for debits with units
-            if let LedgerEntryCommand::Debit {
-                account_id,
-                amount,
-                units: Some(unit_count),
-            } = entry
-            {
-                let unit_rate_row = client
-                    .query_opt(
-                        "SELECT unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
-                        &[&entity_id, &account_id.as_ref()],
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-
-                let unit_rate_id: Option<String> = unit_rate_row.and_then(|row| row.get(0));
-
-                if unit_rate_id.is_some() {
-                    let cost_per_unit = if !unit_count.is_zero() {
-                        amount
-                            .checked_div(*unit_count)
-                            .ok_or_else(|| StorageError::Other("invalid unit cost".into()))?
-                    } else {
-                        Decimal::ZERO
-                    };
+            if unit_rate_id.is_none() {
+                continue;
+            }
+            match entry.lot_action()? {
+                None => {}
+                Some(LotAction::Purchase {
+                    units: unit_count,
+                    cost: amount,
+                    price: cost_per_unit,
+                }) => {
                     let units_str = unit_count.to_string();
                     let cpu_str = cost_per_unit.to_string();
                     let lot_row = client
@@ -582,32 +559,14 @@ impl StorageBackend for PostgresStorage {
                             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                     }
                 }
-            }
-
-            // Handle lot depletion for credits with units (FIFO)
-            if let LedgerEntryCommand::Credit {
-                account_id,
-                units: Some(unit_count),
-                ..
-            } = entry
-            {
-                let unit_rate_row = client
-                    .query_opt(
-                        "SELECT unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
-                        &[&entity_id, &account_id.as_ref()],
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-
-                let unit_rate_id: Option<String> = unit_rate_row.and_then(|row| row.get(0));
-
-                if unit_rate_id.is_some() {
+                Some(LotAction::Deplete { units, method }) => {
                     inventory::deplete_selected(
                         &mut client,
                         entity_id,
                         account_id,
                         Some(command.date),
-                        *unit_count,
-                        &CostMethod::Fifo,
+                        units,
+                        &method,
                         &command.dimensions,
                     )?;
                 }
@@ -616,6 +575,39 @@ impl StorageBackend for PostgresStorage {
 
         drop(client);
         guard.commit()
+    }
+
+    fn report_balances(
+        &self,
+        entity_id: &str,
+        from: Option<Date>,
+        to: Date,
+    ) -> Result<Vec<dblentry_core::TrialBalanceItem>, StorageError> {
+        if from.is_some_and(|start| start > to) {
+            return Err(StorageError::Other("report end precedes start".into()));
+        }
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
+        let rows = client
+            .query(
+                "SELECT a.id, a.account_type, COALESCE(SUM(e.amount::NUMERIC),0)::TEXT
+             FROM accounts a LEFT JOIN ledger_entries e
+               ON e.entity_id = a.entity_id AND e.account_id = a.id
+              AND e.date <= $2 AND ($3::TEXT IS NULL OR e.date >= $3)
+             WHERE a.entity_id = $1 AND ($3 IS NULL OR a.account_type IN ('INCOME','EXPENSE'))
+             GROUP BY a.id, a.account_type ORDER BY a.id COLLATE \"C\"",
+                &[&entity_id, &date_to_str(to), &from.map(date_to_str)],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        rows.iter()
+            .map(|row| {
+                Ok(dblentry_core::TrialBalanceItem {
+                    account_id: row.get::<_, &str>(0).into(),
+                    account_type: str_to_account_type(row.get(1)),
+                    balance: decimal_value(row.get(2))?,
+                })
+            })
+            .collect()
     }
 
     fn get_balance(

@@ -1,0 +1,46 @@
+# Financial calculation conventions
+
+These rules apply to FQL on memory, SQLite and PostgreSQL. Dates are calendar dates. A rate of `0.1` means ten percent of the applicable principal.
+
+## Amounts and rounding
+
+- Amounts are base-ten decimals with a 96-bit coefficient and a scale from 0 through 28. Ledger entries retain their scale within this range. Journal debits and credits must match exactly. There is no tolerance for a small difference.
+- Assets and expenses increase with debits. Liabilities, equity and income increase with credits. A negative account balance represents a balance on the opposite side.
+- Report sums use wider decimal accumulators before conversion to a ledger amount. An unrepresentable total fails the report. Do not add rounded display values to reconstruct a subtotal.
+- `round(value, places)` uses nearest rounding with ties to even. At two places, 1.005 becomes 1.00 and 1.015 becomes 1.02. Explicit rounding applies only to the expression where it appears.
+
+## Effective dates and reports
+
+`balance`, `trial_balance`, `units`, `lots`, `cost_basis`, `market_value` and `unrealized_gain` include all applicable activity through the requested day. Rates use the last setting on or before that day. Redeclaring a rate preserves its history.
+
+Statements and income statements include both endpoints. The trial balance shows every account, including unused accounts. Income statements sum only income and expense postings in the period, omit zero movements and append `NET_INCOME` equal to income minus expenses. A single-day period includes that whole day.
+
+## Accruals
+
+For each exact dimension value, carry in the opening principal. On each day from the first through the last, apply that day's postings before calculating interest. Let B be this posted balance, A the unposted accrual from previous days in this command and r the effective rate. A starts at zero. Add the following amount to A each day.
+
+| FQL mode | Increment | Rate convention |
+| --- | --- | --- |
+| No compound clause | B × r | Per day, simple |
+| `COMPOUND DAILY` | (B + A) × r / 365 | Annual, fixed 365 even in leap years |
+| `COMPOUND CONTINUOUS` | (B + A) × r | Per day, reinvested daily |
+
+The historical keyword `CONTINUOUS` uses a discrete daily recurrence. It does not calculate an exponential return. For B = 100 over two days, simple interest at 0.1 earns 20. Daily compounding at an annual rate of 36.5 and the continuous mode at a daily rate of 0.1 each earn 21.
+
+Keep decimal precision during the recurrence. Round A once per dimension to two places, ties to even. Skip zero accruals and post the rest on the specified journal date.
+
+## Distributions
+
+Clip calendar months, quarters or years to the inclusive range. Post at each clipped period end. Weight periods equally unless `PRORATE` selects covered calendar days. For total T and elapsed weight W of total weight D, the cumulative target is T × W / D rounded to cents, ties to even, and clamped between zero and T (in either order). Use exactly T for the last target. Each installment equals the new target minus the previous target, starting from zero.
+
+For 0.06 over ten equal periods, the installments in cents are 1, 0, 1, 0, 1, 1, 0, 1, 0, 1. Zero installments are possible. The final installment retains any residual fractional cent.
+
+## Inventory
+
+Acquisitions and removals use positive quantities. Match the entity, account and requested dimensions first. A parent path includes its descendants. Exclude future acquisitions. FIFO uses acquisition date then insertion order for ties. LIFO reverses both. An ordinary unit credit uses FIFO. A sale cannot exceed matching holdings.
+
+Average cost uses the total remaining carrying amount divided by total remaining units. A partial sale allocates quantities and cost proportionally across eligible lots using cumulative targets. The final sale takes all remaining basis. Gain equals proceeds less the carrying amount removed. Splits scale units by the exact ratio and preserve total carrying amount. A displayed per-unit quotient may recur, so multiplying it back need not recover the original cost.
+
+Same-day changes apply in posting order. Historical reads include all posted changes for that date. A backdated change that would rewrite a later matching lot mutation is rejected. Databases upgraded after lot history was introduced cannot recover earlier states already discarded.
+
+The shared examples in `tests/periods`, `tests/lot_costs` and `tests/inventory` run against each storage backend.
