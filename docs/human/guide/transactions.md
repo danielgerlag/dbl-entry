@@ -85,3 +85,9 @@ Keep the handle on one thread and use it for all operations in the transaction. 
 
 - An error anywhere in a script rolls back the entire batch, including completed explicit blocks.
 - Nested or unfinished explicit blocks and unmatched `COMMIT` or `ROLLBACK` commands return errors.
+
+## PostgreSQL journal numbering
+
+Each journal receives a unique number from a database sequence shared by all entities. Allocation does not wait for another entity's open transaction. Rollbacks and crashes can leave gaps, and transactions may commit in a different order from allocation. Use journal IDs for references. For a count of committed journals, count the rows.
+
+Stop older writers before upgrading. The first startup initializes the sequence above both the highest stored journal number and the legacy counter. Reopening the database preserves the sequence, including numbers allocated in rolled-back transactions. The legacy counter is no longer updated.
