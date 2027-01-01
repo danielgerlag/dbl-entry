@@ -72,6 +72,20 @@ jobs:
     name: Docker Build
     # Playwright 1.58 supports Ubuntu 24.04 for its Chromium dependencies.
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dblentry
+          POSTGRES_PASSWORD: dblentry
+          POSTGRES_DB: dblentry
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dblentry"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v5
       - name: Build Docker image
@@ -96,7 +110,21 @@ jobs:
         working-directory: ui
         run: |
           npx playwright install --with-deps chromium
-          container=$(docker run --rm -d -p 127.0.0.1:3001:3000 dblentry:${{ github.sha }})
-          trap 'docker stop "$container"' EXIT
-          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3001/health
-          npm run test:smoke
+          for backend in memory sqlite postgres; do
+            echo "Running browser workflows with $backend"
+            cat > "$RUNNER_TEMP/ui.toml" <<EOF
+          [server]
+          host = "127.0.0.1"
+          port = 3001
+          [storage]
+          backend = "$backend"
+          sqlite_path = "/tmp/ui.db"
+          postgres_url = "host=127.0.0.1 user=dblentry password=dblentry dbname=dblentry"
+          EOF
+            container=$(docker run --rm -d --network host -v "$RUNNER_TEMP/ui.toml:/ui.toml:ro" dblentry:${{ github.sha }} --config /ui.toml)
+            trap 'docker stop "$container"' EXIT
+            curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3001/health
+            npm run test:smoke
+            docker stop "$container"
+            trap - EXIT
+          done

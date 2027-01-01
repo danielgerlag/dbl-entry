@@ -10,6 +10,6 @@ export default defineConfig({
   webServer: {
     command: 'npm run preview -- --host 127.0.0.1 --port 5173 --strictPort',
     url: 'http://127.0.0.1:5173/health',
-    env: { DBLENTRY_API_URL: 'http://127.0.0.1:3001' },
+    env: { DBLENTRY_API_URL: process.env.DBLENTRY_API_URL || 'http://127.0.0.1:3001' },
   },
 })
