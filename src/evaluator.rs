@@ -53,6 +53,7 @@ fn numeric(value: &DataValue) -> Result<Decimal, EvaluationError> {
 fn compare(left: &DataValue, right: &DataValue) -> Result<std::cmp::Ordering, EvaluationError> {
     match (left, right) {
         (DataValue::Date(a), DataValue::Date(b)) => Ok(a.cmp(b)),
+        (DataValue::Percentage(a), DataValue::Percentage(b)) => Ok(a.cmp(b)),
         _ => Ok(numeric(left)?.cmp(&numeric(right)?)),
     }
 }
@@ -229,6 +230,7 @@ impl ExpressionEvaluator {
                 ast::Literal::Account(a) => DataValue::AccountId(a.clone()),
                 ast::Literal::Percentage(p) => DataValue::Percentage(
                     decimal_value(p)
+                        .and_then(|value| multiply_amount(value, Decimal::new(1, 2)))
                         .map_err(|e| EvaluationError::InvalidArgument(e.to_string()))?,
                 ),
             },

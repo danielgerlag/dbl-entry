@@ -137,16 +137,29 @@ peg::parser! {
                 Ok(result)
             }
 
-        // e.g. 'TRUE', '42', 'hello world'
+        rule percentage() -> Literal
+            = p:$("-"? num()+ ("." num()+)?) "%" { Literal::Percentage(Arc::from(p)) }
+
+        // Adjacent identifiers are operands (17%end). Whitespace alone
+        // does not end an expression: recognize the following clause too.
+        rule percentage_boundary()
+            = __* ("," / ";" / ")" / "]" / "=" / "<" / ">" / "!=" / ![_])
+            / __+ (kw_as() __+ ident()
+                 / kw_in() __* "["
+                 / (kw_debit() / kw_credit() / kw_proceeds()) __+ "@"
+                 / kw_method() __+ cost_method()
+                 / kw_description() __+
+                 / (kw_then() / kw_else() / kw_when()) __+
+                 / date())
+
         rule literal() -> Literal
-            = r:real() { Literal::Real(r) }
+            = p:percentage() &percentage_boundary() { p }
+            / r:real() { Literal::Real(r) }
             / d:date() { Literal::Date(d) }
             / i:integer() { Literal::Integer(i) }
             / b:boolean() { Literal::Boolean(b) }
             / t:text() { Literal::Text(t) }
             / a:account_id() { Literal::Account(a) }
-            / pr:real() "%" { Literal::Percentage(pr) }
-            / pi:$("-"? num()+) "%" { Literal::Percentage(Arc::from(pi)) }
             / kw_null() { Literal::Null }
 
 
@@ -166,11 +179,16 @@ peg::parser! {
             = z:expression() _* kw_as() _* a:ident() { UnaryExpression::alias(z, a) }
             / expression()
 
+        // END terminates a CASE branch, but is also a legal variable name.
+        rule case_result() -> Expression
+            = p:percentage() &(__+ kw_end() !alpha_num()) { UnaryExpression::literal(p) }
+            / expression()
+
         rule when_expression() -> (Expression, Expression)
-            = kw_when() __+ when:expression() __+ kw_then() __+ then:expression() __+ { (when, then) }
+            = kw_when() __+ when:expression() __+ kw_then() __+ then:case_result() __+ { (when, then) }
 
         rule else_expression() -> Expression
-            = kw_else() __+ else_:expression() __+ { else_ }
+            = kw_else() __+ else_:case_result() __+ { else_ }
 
             #[cache_left_rec]
         pub rule expression() -> Expression

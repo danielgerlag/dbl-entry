@@ -688,6 +688,7 @@ impl StorageBackend for SqliteStorage {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
+        dblentry_core::storage::validate_statement_range(from, to)?;
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
 

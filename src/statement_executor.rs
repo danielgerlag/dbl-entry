@@ -927,7 +927,7 @@ impl StatementExecutor {
             dims
         };
 
-        let periods = generate_periods(start_date, end_date, &cmd.period);
+        let periods = generate_periods(start_date, end_date, &cmd.period)?;
         let weight = if cmd.prorate {
             (end_date - start_date).whole_days() + 1
         } else {
@@ -1133,60 +1133,35 @@ impl StatementExecutor {
 }
 
 /// Generate a list of (period_start, period_end) date tuples for the given range and frequency.
-fn generate_periods(start: Date, end: Date, period: &Period) -> Vec<(Date, Date)> {
+fn generate_periods(
+    start: Date,
+    end: Date,
+    period: &Period,
+) -> Result<Vec<(Date, Date)>, EvaluationError> {
+    use time::Month::*;
     let mut periods = Vec::new();
     let mut cursor = start;
-
     while cursor <= end {
-        let period_end = match period {
-            Period::Monthly => {
-                let m = cursor.month().next();
-                let (y, next_month) = if m == time::Month::January {
-                    (cursor.year() + 1, m)
-                } else {
-                    (cursor.year(), m)
-                };
-                // First day of next month minus 1 day = last day of current period month
-                let first_of_next = Date::from_calendar_date(y, next_month, 1).unwrap();
-                first_of_next.previous_day().unwrap()
-            }
-            Period::Quarterly => {
-                let quarter_end_month = match cursor.month() {
-                    time::Month::January | time::Month::February | time::Month::March => {
-                        time::Month::March
-                    }
-                    time::Month::April | time::Month::May | time::Month::June => time::Month::June,
-                    time::Month::July | time::Month::August | time::Month::September => {
-                        time::Month::September
-                    }
-                    time::Month::October | time::Month::November | time::Month::December => {
-                        time::Month::December
-                    }
-                };
-                let (y, next_month) = match quarter_end_month {
-                    time::Month::December => (cursor.year() + 1, time::Month::January),
-                    _ => (cursor.year(), quarter_end_month.next()),
-                };
-                let first_of_next = Date::from_calendar_date(y, next_month, 1).unwrap();
-                first_of_next.previous_day().unwrap()
-            }
-            Period::Yearly => {
-                let first_of_next_year =
-                    Date::from_calendar_date(cursor.year() + 1, time::Month::January, 1).unwrap();
-                first_of_next_year.previous_day().unwrap()
-            }
+        // Use the current year's last day of the period, even in December 9999.
+        let month = match period {
+            Period::Monthly => cursor.month(),
+            Period::Quarterly => match cursor.month() {
+                January | February | March => March,
+                April | May | June => June,
+                July | August | September => September,
+                October | November | December => December,
+            },
+            Period::Yearly => December,
         };
-
-        // Clamp period_end to the overall end date
-        let clamped_end = if period_end > end { end } else { period_end };
-        periods.push((cursor, clamped_end));
-
-        // Move cursor to next period
-        cursor = match period_end.next_day() {
-            Some(d) => d,
-            None => break,
+        let last = time::util::days_in_year_month(cursor.year(), month);
+        let period_end = Date::from_calendar_date(cursor.year(), month, last)
+            .map_err(|e| EvaluationError::InvalidArgument(e.to_string()))?
+            .min(end);
+        periods.push((cursor, period_end));
+        let Some(next) = period_end.next_day() else {
+            break;
         };
+        cursor = next;
     }
-
-    periods
+    Ok(periods)
 }
