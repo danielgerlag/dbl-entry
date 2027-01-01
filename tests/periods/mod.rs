@@ -119,3 +119,54 @@ backend_test!(
         }
     }
 );
+
+backend_test!(
+    distribution_rounds_cumulative_weights_to_even,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, BOOK);
+        for (plan, total, dates, expected_cents) in [
+            (
+                "equal",
+                "0.05",
+                "2024-01-01 TO 2024-10-31 PERIOD MONTHLY",
+                &[0, 1, 2, 2, 2, 3, 4, 4, 4, 5][..],
+            ),
+            (
+                "negative",
+                "-0.05",
+                "2024-01-01 TO 2024-10-31 PERIOD MONTHLY",
+                &[0, -1, -2, -2, -2, -3, -4, -4, -4, -5][..],
+            ),
+            // One day in January, 29 in leap-year February, ten in March.
+            // The first target is 2.5 cents and the next is 30/40 of a dollar.
+            (
+                "daily",
+                "1.00",
+                "2024-01-31 TO 2024-03-10 PERIOD MONTHLY PRORATE",
+                &[2, 75, 100][..],
+            ),
+        ] {
+            let r = run_batch(
+                exec,
+                ctx,
+                &format!(
+                    "DISTRIBUTE {total} FROM {dates}
+                FOR Plan='{plan}' DESCRIPTION 'allocation' DEBIT @cash, CREDIT @income;
+                GET statement(@cash,2024-01-01,2024-10-31,Plan='{plan}') AS schedule;"
+                ),
+            );
+            let DataValue::Statement(rows) = &r.last().unwrap().variables["schedule"] else {
+                panic!("expected schedule")
+            };
+            assert_eq!(rows.len(), expected_cents.len());
+            for (row, cents) in rows.iter().zip(expected_cents) {
+                assert_eq!(
+                    row.balance,
+                    Decimal::new(*cents, 2),
+                    "{plan} on {}",
+                    row.date
+                );
+            }
+        }
+    }
+);
