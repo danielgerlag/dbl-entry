@@ -1156,6 +1156,11 @@ impl StorageBackend for SqliteStorage {
         let filters = dimension.cloned().into_iter().collect();
         let _session = self.session.lock();
         self.require_entity(entity_id)?;
+        if self.try_get_unit_rate_id(entity_id, account_id)?.is_none() {
+            return Err(StorageError::Other(format!(
+                "Account @{account_id} is not a unit account"
+            )));
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .savepoint()

@@ -95,6 +95,9 @@ fn direct(storage: Arc<dyn StorageBackend>) {
         "CREATE RATE Price; CREATE ACCOUNT @fund ASSET UNITS 'Price';
         CREATE JOURNAL 2024-01-01, 10, 'buy' DEBIT @fund 1 UNITS AT 10, CREDIT @equity;",
     );
+    for account in ["missing", "bank"] {
+        assert!(storage.split_lots(&name, account, 2.into(), None).is_err());
+    }
     let credit = LedgerEntryCommand::Credit {
         account_id: "fund".into(),
         amount: 10.into(),
@@ -546,5 +549,32 @@ backend_test!(
             "100",
             "existing selection",
         );
+    }
+);
+
+backend_test!(
+    rollback_journal_counts,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        use dblentry::api::v1::mappers::map_execution_results;
+        run_batch(exec, ctx, OPEN_BOOKS);
+        let rows = run_batch(exec, ctx, &format!(
+            "{DEPOSIT} BEGIN; {DEPOSIT} {CHECK_BANK}; ROLLBACK;
+             BEGIN; {DEPOSIT} COMMIT;
+             BEGIN; DISTRIBUTE 9 FROM 2024-01-01 TO 2024-03-31 PERIOD MONTHLY DESCRIPTION 'allocation'
+             DEBIT @bank, CREDIT @equity; ROLLBACK; {CHECK_BANK};"
+        ));
+        let receipt = map_execution_results(&rows);
+        assert_eq!(receipt.metadata.statements_executed, 12);
+        assert_eq!(receipt.metadata.journals_created, 2);
+        assert_eq!(rows[2].journals_created, 0);
+        assert_eq!(rows[9].journals_created, 0);
+        assert_money(
+            &rows[3].variables["bank"],
+            "200",
+            "read inside rollback preserved",
+        );
+        assert_money(&rows[11].variables["bank"], "200", "committed only");
+        let rolled = run_batch(exec, ctx, &format!("BEGIN; {DEPOSIT} ROLLBACK;"));
+        assert_eq!(map_execution_results(&rolled).metadata.journals_created, 0);
     }
 );

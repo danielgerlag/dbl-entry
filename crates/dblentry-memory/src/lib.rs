@@ -655,6 +655,9 @@ impl StorageBackend for InMemoryStorage {
         let entity = entities
             .get_mut(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
+        if !entity.ledger_accounts.contains_key(account_id) {
+            return Err(StorageError::AccountNotFound(account_id.into()));
+        }
         let store = entity.lot_stores.get_mut(account_id).ok_or_else(|| {
             StorageError::Other(format!("Account @{} is not a unit account", account_id))
         })?;

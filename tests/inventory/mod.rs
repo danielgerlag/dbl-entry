@@ -506,3 +506,41 @@ backend_test!(
         }
     }
 );
+
+backend_test!(
+    split_requires_a_unit_account,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        use dblentry::evaluator::EvaluationError;
+        use dblentry::storage::StorageError;
+        run_batch(exec, ctx, OPEN);
+        // An empty position and a position containing only later lots are valid.
+        run_batch(exec, ctx, &format!("{SPLIT} {FUTURE} {SPLIT}"));
+        for account in ["missing", "cash"] {
+            let script =
+                lexer::parse(&format!("{EARLY} SPLIT @{account} 2 FOR 1 2024-04-01;")).unwrap();
+            let err = exec.execute_script(ctx, &script).unwrap_err();
+            match account {
+                "missing" => assert!(
+                    matches!(
+                        err,
+                        EvaluationError::StorageError(StorageError::AccountNotFound(_))
+                    ),
+                    "{err}"
+                ),
+                _ => assert!(err.to_string().contains("not a unit account"), "{err}"),
+            }
+            position(exec, ctx, "2024-04-01", ["0", "0", "0", "0"]);
+        }
+        let rows = run_batch(
+            exec,
+            ctx,
+            "GET units(@fund,2024-12-31) AS held, balance(@cash,2024-12-31) AS cash;",
+        );
+        assert_money(&rows[0].variables["held"], "1", "later lot unchanged");
+        assert_money(
+            &rows[0].variables["cash"],
+            "-30",
+            "earlier write rolled back",
+        );
+    }
+);

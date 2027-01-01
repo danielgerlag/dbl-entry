@@ -623,6 +623,7 @@ name = "dblentry"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bigdecimal",
  "clap",
  "criterion",
  "dblentry-core",
@@ -632,6 +633,7 @@ dependencies = [
  "dblentry-sqlite",
  "metrics",
  "metrics-exporter-prometheus",
+ "num-integer",
  "paste",
  "peg",
  "postgres",

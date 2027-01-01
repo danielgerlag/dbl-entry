@@ -1133,6 +1133,11 @@ impl StorageBackend for PostgresStorage {
         self.standalone(|| {
             self.prepare_script(&[entity_id])?;
             self.require_entity(entity_id)?;
+            if self.try_get_unit_rate_id(entity_id, account_id)?.is_none() {
+                return Err(StorageError::Other(format!(
+                    "Account @{account_id} is not a unit account"
+                )));
+            }
             let conn = self.pool.checkout()?;
             let mut client = conn.borrow_mut();
             let lots =

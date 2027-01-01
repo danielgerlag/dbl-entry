@@ -7,7 +7,7 @@ use time::Date;
 
 use crate::{
     ast::{
-        self, AccountExpression, AccrueCommand, Compounding, CreateCommand, CreateRateExpression,
+        self, AccountExpression, AccrueCommand, CreateCommand, CreateRateExpression,
         DistributeCommand, GetExpression, JournalExpression, LedgerOperation, Period, SellCommand,
         SetCommand, SetRateExpression, SplitCommand, Statement,
     },
@@ -413,6 +413,11 @@ impl StatementExecutor {
             }
             results.push(self.execute_statement(context, statement)?);
             if matches!(statement, Statement::Rollback) {
+                // Preserve reads and statement positions for batch receipts, but
+                // only count journals that survive the transaction.
+                for result in &mut results[block_start..index] {
+                    result.journals_created = 0;
+                }
                 // Check the discarded block itself. A concurrent creator could
                 // already have reused this name by the time we query storage.
                 let removed = statements[block_start..index].iter().any(|s| {
@@ -830,27 +835,15 @@ impl StatementExecutor {
                     if !amount.is_zero() {
                         let position = positions
                             .entry(dblentry_core::dimensions::encode(&key)?)
-                            .or_insert((key, Decimal::ZERO, Decimal::ZERO));
+                            .or_insert_with(|| {
+                                (key, Decimal::ZERO, crate::accrual::Accrued::default())
+                            });
                         position.1 = add_amount(position.1, amount)?;
                     }
                 }
             }
             for (_, balance, accrued) in positions.values_mut() {
-                // Simple interest never earns interest within this accrual.
-                let principal = match accrue.compounding {
-                    None => Some(*balance),
-                    Some(_) => balance.checked_add(*accrued),
-                };
-                *accrued = principal
-                    .and_then(|base| base.checked_mul(rate))
-                    .and_then(|interest| match accrue.compounding {
-                        Some(Compounding::Daily) => interest.checked_div(dec!(365)),
-                        _ => Some(interest),
-                    })
-                    .and_then(|interest| accrued.checked_add(interest))
-                    .ok_or_else(|| {
-                        EvaluationError::General("accrual exceeds decimal precision".into())
-                    })?;
+                accrued.add_day(*balance, rate, accrue.compounding.as_ref())?;
             }
 
             dt = match dt.next_day() {
@@ -863,7 +856,7 @@ impl StatementExecutor {
         // Evaluate and validate every group before posting any of them.
         let mut journals = Vec::with_capacity(positions.len());
         for (dimension_value, _, amount) in positions.into_values() {
-            let amount = amount.round_dp(2);
+            let amount = amount.finish()?;
             if amount.is_zero() {
                 continue;
             }

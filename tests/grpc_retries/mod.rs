@@ -31,7 +31,8 @@ fn exercise(open: impl Fn() -> Arc<dyn StorageBackend>, durable: bool) {
         entity_id: entity.clone(),
     };
     let script = raw(
-        "CREATE JOURNAL 2024-01-01, 10.01, 'deposit' DEBIT @bank, CREDIT @capital;
+        "BEGIN; CREATE JOURNAL 2024-01-01, 3, 'discard' DEBIT @bank, CREDIT @capital; ROLLBACK;
+        CREATE JOURNAL 2024-01-01, 10.01, 'deposit' DEBIT @bank, CREDIT @capital;
         GET balance(@bank,2024-01-01) AS amount;",
     );
     let journal = pb::CreateJournalRequest {

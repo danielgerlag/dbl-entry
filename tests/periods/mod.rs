@@ -659,3 +659,106 @@ backend_test!(
         }
     }
 );
+
+backend_test!(
+    accrual_subcent_boundaries,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{BOOK} CREATE RATE R;
+            CREATE JOURNAL 2024-01-01, 0.05, 'base' FOR Client='A' DEBIT @cash, CREDIT @income;"
+            ),
+        );
+        for (mode, rates) in [
+            (
+                "",
+                [
+                    "0.0999999999999999999999999999",
+                    "0.1",
+                    "0.1000000000000000000000000001",
+                ],
+            ),
+            (
+                "COMPOUND CONTINUOUS",
+                [
+                    "0.0999999999999999999999999999",
+                    "0.1",
+                    "0.1000000000000000000000000001",
+                ],
+            ),
+            (
+                "COMPOUND DAILY",
+                [
+                    "36.499999999999999999999999999",
+                    "36.5",
+                    "36.500000000000000000000000001",
+                ],
+            ),
+        ] {
+            for (rate, want) in rates.into_iter().zip(["0", "0", "0.01"]) {
+                let rows = run_batch(
+                    exec,
+                    ctx,
+                    &format!(
+                        "BEGIN; SET RATE R {rate} 2024-01-01;
+                     ACCRUE @cash FROM 2024-01-01 TO 2024-01-01 WITH RATE R {mode} BY Client
+                     INTO JOURNAL 2024-02-01, 'interest' DEBIT @expense, CREDIT @income;
+                     GET balance(@expense,2024-02-01) AS earned; ROLLBACK;"
+                    ),
+                );
+                assert_money(
+                    &rows[3].variables["earned"],
+                    want,
+                    &format!("{mode} {rate}"),
+                );
+            }
+        }
+        // The second rate is just above 1/21. Reinvesting 0.0025 takes the
+        // two-day accrual just above 0.005, even though both days alone round to zero.
+        let rows = run_batch(
+            exec,
+            ctx,
+            "SET RATE R 0.05 2024-01-01;
+             SET RATE R 0.0476190476190476190476190477 2024-01-02;
+             ACCRUE @cash FROM 2024-01-01 TO 2024-01-02 WITH RATE R COMPOUND CONTINUOUS BY Client
+             INTO JOURNAL 2024-02-01, 'interest' DEBIT @expense, CREDIT @income;
+             GET balance(@expense,2024-02-01) AS earned;",
+        );
+        assert_money(
+            &rows[3].variables["earned"],
+            "0.01",
+            "compound before rounding",
+        );
+    }
+);
+
+backend_test!(
+    accrual_overflow_rolls_back,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, &format!("{BOOK} CREATE RATE R;"));
+        for end in ["2024-01-02", "2024-01-05"] {
+            let sql = format!(
+                "SET RATE R 10000000000000000000000000000.0 2024-01-01;
+                 CREATE JOURNAL 2024-01-01, 1, 'base' FOR Client='A' DEBIT @cash, CREDIT @income;
+                 ACCRUE @cash FROM 2024-01-01 TO {end} WITH RATE R COMPOUND CONTINUOUS BY Client
+                 INTO JOURNAL 2024-02-01, 'interest' DEBIT @expense, CREDIT @income;"
+            );
+            let err = exec
+                .execute_script(ctx, &lexer::parse(&sql).unwrap())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    dblentry::evaluator::EvaluationError::StorageError(
+                        dblentry::storage::StorageError::AmountPrecision
+                    )
+                ),
+                "{err}"
+            );
+            let rows = run_batch(exec, ctx, "GET balance(@cash,2024-02-01) AS cash;");
+            assert_money(&rows[0].variables["cash"], "0", "accrual rollback");
+        }
+    }
+);
