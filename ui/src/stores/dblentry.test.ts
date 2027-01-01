@@ -67,10 +67,20 @@ it('clears stale data and ignores failures from superseded requests', async () =
   await first
   expect(store.error).toBeNull()
   expect(store.loading).toBe(true)
-  current.resolve({ ...response('ignore'), success: false, error: 'failed' })
+  current.resolve({ ...response('ignore'), success: false, error: { code: 'ACCOUNT_NOT_FOUND', message: 'failed' } })
   await second
   expect(store.error).toBe('failed')
   expect(store.trialBalance).toEqual([])
   expect(store.accountCount).toBe(0)
   expect(store.loading).toBe(false)
+})
+
+it('supports legacy string errors and a missing error message', async () => {
+  const store = useDblEntryStore()
+  vi.mocked(executeFqlV1).mockResolvedValueOnce({ ...response('unused'), success: false, error: 'legacy error' })
+  await store.fetchDashboard()
+  expect(store.error).toBe('legacy error')
+  vi.mocked(executeFqlV1).mockResolvedValueOnce({ ...response('unused'), success: false })
+  await store.fetchDashboard()
+  expect(store.error).toBe('Dashboard request failed')
 })

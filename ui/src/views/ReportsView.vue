@@ -172,7 +172,7 @@
 import { formatMoney, amount, sumAmounts } from '../lib/money'
 import { ref, computed, onMounted, watch } from 'vue'
 import { useEntityStore } from '../stores/entity'
-import { executeFqlV1, type TrialBalanceItemDto } from '../api/client'
+import { executeFqlV1, errorMessage, type TrialBalanceItemDto } from '../api/client'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import DatePicker from 'primevue/datepicker'
@@ -237,7 +237,7 @@ async function fetchReport() {
     const resp = await executeFqlV1(query, entityStore.activeEntity)
     if (request !== latestRequest) return
     if (!resp.success) {
-      error.value = resp.error || 'Failed to fetch report data'
+      error.value = errorMessage(resp.error, 'Failed to fetch report data')
       return
     }
     const bsVal = resp.results.find(r => r.name === 'bs')?.value

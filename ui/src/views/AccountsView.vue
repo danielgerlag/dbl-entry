@@ -82,7 +82,7 @@
 <script setup lang="ts">
 import { formatMoney } from '../lib/money'
 import { ref, onMounted, watch } from 'vue'
-import { executeFql, executeFqlV1, getResultValue, escapeFql, type TrialBalanceItemDto, type StatementTxnDto } from '../api/client'
+import { executeFql, executeFqlV1, errorMessage, getResultValue, escapeFql, type TrialBalanceItemDto, type StatementTxnDto } from '../api/client'
 import { useEntityStore } from '../stores/entity'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
@@ -158,7 +158,7 @@ async function loadStatement() {
         }
       }
     } else {
-      toast.add({ severity: 'error', summary: 'Statement error', detail: resp.error || 'Unknown error', life: 5000 })
+      toast.add({ severity: 'error', summary: 'Statement error', detail: errorMessage(resp.error, 'Unknown error'), life: 5000 })
     }
   } catch (e: any) {
     toast.add({ severity: 'error', summary: 'Failed to load statement', detail: e.message, life: 5000 })

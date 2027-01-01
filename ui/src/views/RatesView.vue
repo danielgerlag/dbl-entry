@@ -64,7 +64,7 @@
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import { executeFql, executeFqlV1, getResultValue, escapeFql } from '../api/client'
+import { executeFql, executeFqlV1, errorMessage, getResultValue, escapeFql } from '../api/client'
 import { useEntityStore } from '../stores/entity'
 import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
@@ -127,7 +127,7 @@ async function doLookup() {
         lookupResult.value = 'Not found'
       }
     } else {
-      lookupResult.value = resp.error || 'Not found'
+      lookupResult.value = errorMessage(resp.error, 'Not found')
     }
   } catch (e: any) {
     lookupResult.value = null

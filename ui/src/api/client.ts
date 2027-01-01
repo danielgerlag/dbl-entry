@@ -72,11 +72,15 @@ export type DataValueDto =
 export interface FqlResponseV1 {
   success: boolean
   results: ResultEntryDto[]
-  error?: string
+  error?: string | { code: string; message: string }
   metadata: {
     statements_executed: number
     journals_created: number
   }
+}
+
+export function errorMessage(error: FqlResponseV1['error'], fallback: string): string {
+  return (typeof error === 'string' ? error : error?.message) || fallback
 }
 
 async function safeJson<T>(res: Response): Promise<T> {

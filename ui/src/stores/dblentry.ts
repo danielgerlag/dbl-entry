@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
-import { executeFqlV1, getResultValue, type TrialBalanceItemDto } from '../api/client'
+import { executeFqlV1, errorMessage, getResultValue, type TrialBalanceItemDto } from '../api/client'
 import { useEntityStore } from './entity'
 
 export const useDblEntryStore = defineStore('dblentry', () => {
@@ -35,7 +35,7 @@ export const useDblEntryStore = defineStore('dblentry', () => {
       )
       if (request !== latest) return
       if (!resp.success) {
-        error.value = typeof resp.error === 'string' ? resp.error : 'Dashboard request failed'
+        error.value = errorMessage(resp.error, 'Dashboard request failed')
         return
       }
       const tb = getResultValue(resp, 'tb')
