@@ -177,6 +177,32 @@ are cleaned up every five minutes. The memory backend only remembers keys for
 the current process. Upgrading cannot recover keys from an older in-memory
 cache. When authentication is disabled, all clients share one key namespace.
 
+### HTTP failures
+
+The legacy and v1 FQL endpoints, REST operations and transactional batches use the following statuses for script errors. Structured v1 clients can also inspect `error.code`.
+
+| Status | Meaning | Example |
+| --- | --- | --- |
+| 400 | Invalid script or arguments | Unknown function or malformed date |
+| 404 | Missing ledger resource | Account, entity or effective rate unavailable |
+| 409 | Conflict | Duplicate account or entity, or a busy or mismatched retry key |
+| 422 | Business rule or arithmetic failure | Unbalanced journal or insufficient units |
+| 500 | Internal execution failure | Database or worker failure |
+
+Duplicate entity creation now returns a conflict on every backend. Use `USE ENTITY` for an existing book. A 4xx response usually requires changing the request. A busy key can be retried unchanged.
+
+### Retrying a batch or gRPC write
+
+`POST /api/v1/fql/batch` accepts the same `Idempotency-Key` header as the single-script endpoint. Use one key per operation, unique across the two endpoints. Keep the same credential, ordered entry IDs, exact FQL strings and transaction mode on retries. JSON whitespace and an omitted default `transaction: true` do not affect the match. A keyed batch allows at most 100 entries and 1,000 parsed statements.
+
+- In the default transactional mode any failure rolls back all entries and releases the key.
+- With `"transaction": false`, each entry has its own outcome. Check the results even on HTTP 200. Failed entries include their HTTP classification in `status`. A keyed request isolates entries with savepoints, commits successful entries together with the complete result and returns that same result on replay (208). A storage or worker failure aborts the keyed batch. Without a key, each entry commits independently.
+- To correct a partially successful batch, send only the failed entries with a new key.
+
+For gRPC, send one nonempty ASCII `idempotency-key` metadata value on `ExecuteFql`, `CreateEntity`, `CreateAccount`, `CreateRate`, `SetRate` or `CreateJournal`. A retry with the same method and request fields returns the original result and `idempotency-replayed: true` in response metadata. Map ordering is immaterial. A different request using that key returns `ALREADY_EXISTS`. A concurrent request can wait or receive `ABORTED`. As before, check the `success` field on `ExecuteFql` for script errors.
+
+The gRPC listener has no authenticated caller identity. It uses a separate shared namespace, so generate globally unique keys such as random UUIDs. HTTP and gRPC retries use the same 24-hour lifetime and storage guarantees described above. Keep retries on the original transport.
+
 ### REST API
 
 | Method | Endpoint | Description |

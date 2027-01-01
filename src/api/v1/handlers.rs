@@ -242,7 +242,11 @@ pub async fn batch_fql_handler(
     });
     let result = tokio::task::spawn_blocking(move || execute_batch(&exec, &store, key, req))
         .await
-        .unwrap_or_else(|_| Err(EvaluationError::Internal("Batch worker failed".into())));
+        .unwrap_or_else(|_| {
+            Err(BatchError::Execution(EvaluationError::Internal(
+                "Batch worker failed".into(),
+            )))
+        });
     histogram!(
         "fql_request_duration_seconds",
         start.elapsed().as_secs_f64()
@@ -257,8 +261,26 @@ pub async fn batch_fql_handler(
         Ok(Outcome::Busy) => {
             batch_error(StatusCode::CONFLICT, "Request already in progress".into())
         }
-        Err(e) => {
-            counter!("fql_errors_total",1,"type"=>"batch");
+        Err(BatchError::Parse(id, error)) => {
+            let body = BatchFqlResponse {
+                success: false,
+                error: Some(error.clone()),
+                results: vec![BatchResultEntry {
+                    id,
+                    success: false,
+                    status: Some(400),
+                    data: vec![],
+                    error: Some(error),
+                }],
+                metadata: FqlMetadataDto {
+                    statements_executed: 0,
+                    journals_created: 0,
+                },
+            };
+            (StatusCode::BAD_REQUEST, Json(body)).into_response()
+        }
+        Err(BatchError::Execution(e)) => {
+            counter!("fql_errors_total", 1, "type" => "batch");
             batch_error(
                 crate::api::evaluation_status(&e),
                 crate::api::public_error(&e),
@@ -273,6 +295,17 @@ pub async fn batch_fql_handler(
     response
 }
 
+enum BatchError {
+    Parse(String, String),
+    Execution(EvaluationError),
+}
+
+impl From<EvaluationError> for BatchError {
+    fn from(e: EvaluationError) -> Self {
+        Self::Execution(e)
+    }
+}
+
 type Entry = (String, Result<Vec<crate::ast::Statement>, String>);
 
 fn execute_batch(
@@ -280,7 +313,7 @@ fn execute_batch(
     store: &IdempotencyStore,
     key: Option<RequestKey>,
     req: BatchFqlRequest,
-) -> Result<Outcome, EvaluationError> {
+) -> Result<Outcome, BatchError> {
     let mut ctx = ExecutionContext::new(
         time::OffsetDateTime::now_utc().date(),
         QueryVariables::new(),
@@ -292,22 +325,25 @@ fn execute_batch(
         let parsed = lexer::parse(&entry.fql)
             .map_err(|e| format!("Parse error in statement '{}': {e}", entry.id));
         match &parsed {
-            Err(e) if req.transaction => return Err(EvaluationError::InvalidArgument(e.clone())),
+            Err(e) if req.transaction => return Err(BatchError::Parse(entry.id, e.clone())),
             Ok(stmts) => {
                 count += stmts.len();
-                if count > 1000 {
+                if (req.transaction || key.is_some()) && count > 1000 {
                     return Err(EvaluationError::InvalidArgument(
                         "Batch exceeds maximum of 1000 statements".into(),
-                    ));
+                    )
+                    .into());
                 }
                 // Independent entries reset their entity, including in the outer
                 // writer-lock plan. The plan is never executed for partial batches.
-                if !req.transaction {
+                if !req.transaction && key.is_some() {
                     plan.push(crate::ast::Statement::UseEntity(
                         crate::storage::DEFAULT_ENTITY.into(),
                     ));
                 }
-                plan.extend_from_slice(stmts);
+                if req.transaction || key.is_some() {
+                    plan.extend_from_slice(stmts);
+                }
             }
             _ => {}
         }

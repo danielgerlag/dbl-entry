@@ -96,6 +96,23 @@ fn script_response(
     }
 }
 
+// ExecuteFql historically reports script errors in its response body. Typed
+// mutations use gRPC status codes. Neither failure creates a receipt.
+#[allow(clippy::result_large_err)]
+fn script_failure(
+    error: EvaluationError,
+    raw: bool,
+) -> Result<Response<pb::ExecuteFqlResponse>, Status> {
+    if raw {
+        Ok(Response::new(pb::ExecuteFqlResponse {
+            error: crate::api::public_error(&error),
+            ..Default::default()
+        }))
+    } else {
+        Err(rpc_error(error))
+    }
+}
+
 fn rpc_error(error: EvaluationError) -> Status {
     let message = crate::api::public_error(&error);
     match crate::api::evaluation_status(&error).as_u16() {
@@ -130,6 +147,7 @@ impl DblEntryService {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     async fn write_fql(
         &self,
         fql: &str,
@@ -140,6 +158,7 @@ impl DblEntryService {
         self.write(stmts, entity, key, false).await
     }
 
+    #[allow(clippy::result_large_err)]
     async fn write(
         &self,
         stmts: Vec<Statement>,
@@ -152,6 +171,12 @@ impl DblEntryService {
             QueryVariables::new(),
         );
         ctx.entity_id = Arc::from(resolve_entity_id(entity));
+        let Some(key) = key else {
+            return match self.executor.execute_script_async(&mut ctx, stmts).await {
+                Ok(results) => Ok(Response::new(script_response(&results))),
+                Err(e) => script_failure(e, raw),
+            };
+        };
         let exec = self.executor.clone();
         let store = self.store.clone();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -159,11 +184,7 @@ impl DblEntryService {
                 serde_json::to_value(script_response(results))
                     .map_err(|e| EvaluationError::Internal(e.to_string()))
             };
-            if let Some(key) = key {
-                store.execute(&exec, &mut ctx, &stmts, &key, render)
-            } else {
-                render(&exec.execute_script(&mut ctx, &stmts)?).map(Outcome::New)
-            }
+            store.execute(&exec, &mut ctx, &stmts, &key, render)
         })
         .await
         .map_err(|_| Status::internal("Script worker failed"))?;
@@ -176,13 +197,7 @@ impl DblEntryService {
                     "Idempotency key already used with a different request",
                 ))
             }
-            Err(e) if raw => {
-                return Ok(Response::new(pb::ExecuteFqlResponse {
-                    error: crate::api::public_error(&e),
-                    ..Default::default()
-                }))
-            }
-            Err(e) => return Err(rpc_error(e)),
+            Err(e) => return script_failure(e, raw),
         };
         let mut response = Response::new(
             serde_json::from_value(body)
