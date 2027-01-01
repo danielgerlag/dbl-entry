@@ -170,7 +170,8 @@ async function loadStatement() {
 async function doCreate() {
   if (!newId.value) return
   try {
-    await executeFql(`CREATE ACCOUNT @${newId.value} ${newType.value};`, entityStore.activeEntity)
+    const response = await executeFql(`CREATE ACCOUNT @${newId.value} ${newType.value};`, entityStore.activeEntity)
+    if (!response.success) throw new Error(errorMessage(response.error, 'Could not create account'))
     toast.add({ severity: 'success', summary: 'Account created', detail: `@${newId.value} (${newType.value})`, life: 3000 })
     showCreate.value = false
     newId.value = ''
