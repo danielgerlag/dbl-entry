@@ -281,3 +281,32 @@ backend_test!(
         expect_position(exec, ctx, ["1", "20", "0", "20", "20"]);
     }
 );
+
+backend_test!(
+    liquidation_only_requires_the_final_totals_to_fit,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, OPEN);
+        let tiny = "0.0000000000000000000000000001";
+        let rest = "0.9999999999999999999999999999";
+        // 10 + tiny and 11 - tiny do not fit in Decimal. Both the entire
+        // holding and its carrying amount are exactly representable.
+        for (method, quantities, profit) in [
+            ("AVERAGE", ["10", tiny, rest], "319"),
+            ("FIFO", [tiny, "10", rest], "638"),
+            ("LIFO", [rest, "10", tiny], "957"),
+        ] {
+            for qty in quantities {
+                run_batch(
+                    exec,
+                    ctx,
+                    &format!(
+                        "CREATE JOURNAL 2024-01-01, {qty}, 'in'
+                    DEBIT @fund {qty} UNITS AT 1, CREDIT @cash;"
+                    ),
+                );
+            }
+            run_batch(exec, ctx, &sell("11", method, ""));
+            expect_position(exec, ctx, ["0", "0", profit, profit, "0"]);
+        }
+    }
+);

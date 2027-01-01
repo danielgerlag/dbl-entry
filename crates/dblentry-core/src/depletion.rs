@@ -49,6 +49,27 @@ pub fn plan<K>(
         return Err(StorageError::Other("Insufficient units".into()));
     }
 
+    if available.equals(units) {
+        // No allocation is needed. Only the final total must fit, even
+        // when a prefix of the quantities or costs exceeds Decimal.
+        let mut cost = ExactSum::default();
+        let mut remaining = Vec::with_capacity(lots.len());
+        for (id, lot, price) in lots {
+            cost.push(lot.total(price)?);
+            remaining.push((
+                id,
+                Holding {
+                    units: Decimal::ZERO,
+                    cost: Some(Decimal::ZERO),
+                },
+            ));
+        }
+        return Ok(Depletion {
+            cost: cost.finish()?,
+            remaining,
+        });
+    }
+
     if matches!(method, CostMethod::Average) {
         return average(lots, units, available.finish()?);
     }

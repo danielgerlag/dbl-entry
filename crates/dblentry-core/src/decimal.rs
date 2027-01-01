@@ -43,6 +43,10 @@ impl ExactSum {
         self.0 >= wide(amount)
     }
 
+    pub(crate) fn equals(&self, amount: Decimal) -> bool {
+        self.0 == wide(amount)
+    }
+
     pub fn finish(self) -> Result<Decimal, StorageError> {
         decimal_value(&self.0.normalized().to_plain_string())
     }
