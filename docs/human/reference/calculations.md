@@ -29,6 +29,8 @@ The historical keyword `CONTINUOUS` uses a discrete daily recurrence. It does no
 
 Keep decimal precision during the recurrence. Round A once per dimension to two places, ties to even. Skip zero accruals and post the rest on the specified journal date.
 
+All journal expressions in one `ACCRUE` see the balances before that statement posts any group. This includes changes from earlier statements in the same script. Each group is evaluated and validated first. Journals then post in ascending order by dimension type tag and canonical value text, so the input order cannot change same-day statements. A failure in any group rolls back the entire accrual.
+
 ## Distributions
 
 Clip calendar months, quarters or years to the inclusive range. Post at each clipped period end. Weight periods equally unless `PRORATE` selects covered calendar days. For total T and elapsed weight W of total weight D, the cumulative target is T × W / D rounded to cents, ties to even, and clamped between zero and T (in either order). Use exactly T for the last target. Each installment equals the new target minus the previous target, starting from zero.

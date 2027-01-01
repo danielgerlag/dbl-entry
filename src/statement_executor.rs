@@ -1,9 +1,5 @@
 use dblentry_core::decimal::{add_amount, multiply_amount};
-use std::{
-    collections::{BTreeMap, HashMap},
-    fmt::Display,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt::Display, sync::Arc};
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -324,11 +320,7 @@ impl StatementExecutor {
                 SetCommand::Rate(r) => self.set_rate(context, r)?,
             },
             Statement::UseEntity(name) => {
-                if !self.storage.try_entity_exists(name)? {
-                    return Err(EvaluationError::StorageError(
-                        crate::storage::StorageError::EntityNotFound(name.to_string()),
-                    ));
-                }
+                self.storage.require_entity(name)?;
                 context.entity_id = name.clone();
                 tracing::debug!("Switched to entity: {}", name);
                 ExecutionResult::new()
@@ -397,10 +389,44 @@ impl StatementExecutor {
         context: &mut ExecutionContext,
         statements: &[Statement],
     ) -> Result<Vec<ExecutionResult>, EvaluationError> {
-        statements
-            .iter()
-            .map(|statement| self.execute_statement(context, statement))
-            .collect()
+        let mut results = Vec::with_capacity(statements.len());
+        let mut block_start = 0;
+        let mut previous = context.entity_id.clone();
+        let mut discarded: Option<String> = None;
+        for (index, statement) in statements.iter().enumerate() {
+            match statement {
+                Statement::Begin => {
+                    block_start = index + 1;
+                    previous = context.entity_id.clone();
+                }
+                Statement::UseEntity(_) => discarded = None,
+                Statement::Create(CreateCommand::Entity(_))
+                | Statement::Commit
+                | Statement::Rollback => {}
+                _ => {
+                    if let Some(name) = &discarded {
+                        return Err(
+                            crate::storage::StorageError::EntityNotFound(name.clone()).into()
+                        );
+                    }
+                }
+            }
+            results.push(self.execute_statement(context, statement)?);
+            if matches!(statement, Statement::Rollback) {
+                // Check the discarded block itself. A concurrent creator could
+                // already have reused this name by the time we query storage.
+                let removed = statements[block_start..index].iter().any(|s| {
+                    matches!(s, Statement::Create(CreateCommand::Entity(name)) if name == &context.entity_id)
+                });
+                if removed {
+                    // Return a live context to the caller, but never silently
+                    // redirect the rest of this script to the previous book.
+                    discarded = Some(context.entity_id.to_string());
+                    context.entity_id = previous.clone();
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// Include any request receipt in the same commit as the script.
@@ -791,7 +817,9 @@ impl StatementExecutor {
             start_date,
             end_date,
         )?;
-        let mut positions = HashMap::new();
+        // Order by the same (type, canonical value) used to persist dimensions.
+        // This keeps 1, 1.0 and '1' distinct and fixes same-day journal order.
+        let mut positions = BTreeMap::new();
         let mut dt = start_date;
         while dt <= end_date {
             let rate = self
@@ -801,13 +829,13 @@ impl StatementExecutor {
                 for (key, amount) in changes {
                     if !amount.is_zero() {
                         let position = positions
-                            .entry(key)
-                            .or_insert((Decimal::ZERO, Decimal::ZERO));
-                        position.0 = add_amount(position.0, amount)?;
+                            .entry(dblentry_core::dimensions::encode(&key)?)
+                            .or_insert((key, Decimal::ZERO, Decimal::ZERO));
+                        position.1 = add_amount(position.1, amount)?;
                     }
                 }
             }
-            for (balance, accrued) in positions.values_mut() {
+            for (_, balance, accrued) in positions.values_mut() {
                 // Simple interest never earns interest within this accrual.
                 let principal = match accrue.compounding {
                     None => Some(*balance),
@@ -831,7 +859,10 @@ impl StatementExecutor {
             };
         }
 
-        for (dimension_value, (_, amount)) in positions {
+        // Expressions may read balances that these journals will change.
+        // Evaluate and validate every group before posting any of them.
+        let mut journals = Vec::with_capacity(positions.len());
+        for (dimension_value, _, amount) in positions.into_values() {
             let amount = amount.round_dp(2);
             if amount.is_zero() {
                 continue;
@@ -854,6 +885,9 @@ impl StatementExecutor {
                 dimensions,
             };
             journal.validate_generated_amount()?;
+            journals.push(journal);
+        }
+        for journal in journals {
             self.storage.create_journal(&context.entity_id, &journal)?;
             result.journals_created += 1;
         }

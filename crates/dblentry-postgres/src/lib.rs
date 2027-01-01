@@ -341,9 +341,14 @@ impl StorageBackend for PostgresStorage {
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
+        // Reserve names with orphaned books or rates left by older writers.
         let inserted = client
             .execute(
-                "INSERT INTO entities (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+                "INSERT INTO entities (id) SELECT $1
+                 WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE entity_id = $1)
+                   AND NOT EXISTS (SELECT 1 FROM rate_definitions WHERE entity_id = $1)
+                   AND NOT EXISTS (SELECT 1 FROM rates WHERE entity_id = $1)
+                 ON CONFLICT (id) DO NOTHING",
                 &[&entity_id],
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
@@ -393,6 +398,7 @@ impl StorageBackend for PostgresStorage {
         entity_id: &str,
         account: &AccountExpression,
     ) -> Result<(), StorageError> {
+        self.require_entity(entity_id)?;
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let unit_rate_id_opt = account.unit_rate_id.as_ref().map(|r| r.as_ref());
@@ -410,6 +416,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn create_rate(&self, entity_id: &str, rate: &CreateRateCommand) -> Result<(), StorageError> {
+        self.require_entity(entity_id)?;
         let conn = self.pool.checkout()?;
         conn.borrow_mut()
             .execute(
@@ -421,6 +428,7 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
+        self.require_entity(entity_id)?;
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let date_str = date_to_str(command.date);
@@ -478,6 +486,8 @@ impl StorageBackend for PostgresStorage {
             )
         }) {
             self.prepare_script(&[entity_id])?;
+            // Unit validation looks up accounts before the guarded journal insert.
+            self.require_entity(entity_id)?;
         }
         command
             .validate_unit_accounts(|id| Ok(self.try_get_unit_rate_id(entity_id, id)?.is_some()))?;
@@ -488,10 +498,10 @@ impl StorageBackend for PostgresStorage {
         let now = OffsetDateTime::now_utc().to_string();
         let amount_str = command.amount.to_string();
 
-        client
+        let inserted = client
             .execute(
                 "INSERT INTO journals (id, sequence, date, description, amount, created_at, entity_id)
-                 VALUES ($1, nextval('dblentry_journal_seq'), $2, $3, $4, $5, $6)",
+                 SELECT $1, nextval('dblentry_journal_seq'), $2, $3, $4, $5, id FROM entities WHERE id = $6",
                 &[
                     &jid,
                     &date_str,
@@ -502,6 +512,10 @@ impl StorageBackend for PostgresStorage {
                 ],
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+
+        if inserted == 0 {
+            return Err(StorageError::EntityNotFound(entity_id.into()));
+        }
 
         for (k, v) in &command.dimensions {
             let (kind, dim_val) = encode(v)?;
@@ -1073,6 +1087,7 @@ impl StorageBackend for PostgresStorage {
         // Take the entity lock in a separate statement. At READ COMMITTED
         // a blocked lot query can otherwise see a newer row with stale history.
         self.prepare_script(&[entity_id])?;
+        self.require_entity(entity_id)?;
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
 
@@ -1121,6 +1136,7 @@ impl StorageBackend for PostgresStorage {
         let filters = dimension.cloned().into_iter().collect();
         self.standalone(|| {
             self.prepare_script(&[entity_id])?;
+            self.require_entity(entity_id)?;
             let conn = self.pool.checkout()?;
             let mut client = conn.borrow_mut();
             let lots =

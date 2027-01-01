@@ -55,6 +55,30 @@ fn direct(storage: Arc<dyn StorageBackend>) {
             },
         ],
     };
+    let absent = format!("{name}missing");
+    let rate = dblentry_core::CreateRateCommand { id: "Price".into() };
+    let account = dblentry_core::AccountExpression {
+        id: "bank".into(),
+        account_type: dblentry_core::AccountType::Asset,
+        unit_rate_id: None,
+    };
+    let mut unit_journal = journal.clone();
+    unit_journal.ledger_entries[0] = LedgerEntryCommand::Debit {
+        account_id: "fund".into(),
+        amount: Decimal::ONE,
+        units: Some(Decimal::ONE),
+    };
+    for result in [
+        storage.create_account(&absent, &account),
+        storage.create_rate(&absent, &rate),
+        storage.create_journal(&absent, &journal),
+        storage.create_journal(&absent, &unit_journal),
+    ] {
+        assert!(
+            matches!(&result, Err(dblentry_core::StorageError::EntityNotFound(id)) if id == &absent),
+            "{result:?}"
+        );
+    }
     assert!(storage.create_journal(&name, &journal).is_err());
     let tx = storage.begin_transaction().unwrap();
     assert!(storage.create_journal(&name, &journal).is_err());
@@ -146,12 +170,21 @@ fn postgres_timeout_cannot_acknowledge_an_aborted_transaction() {
     };
     let storage = Arc::new(PostgresStorage::with_pool_size(&url, 1).unwrap());
     let (exec, mut ctx) = setup_with_storage(storage.clone());
-    let name = uuid::Uuid::new_v4().simple().to_string();
+    // CREATE ENTITY now checks accounts for orphan rows. Use a rate so
+    // the write succeeds and only the subsequent read hits the table lock.
+    let name = format!("rate{}", uuid::Uuid::new_v4().simple());
+    let has_rate = |id: &str| {
+        storage
+            .try_list_rates("default")
+            .unwrap()
+            .iter()
+            .any(|rate| rate.as_ref() == id)
+    };
     let mut lock = blocker.transaction().unwrap();
     lock.batch_execute("LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE")
         .unwrap();
     for query in [
-        format!("CREATE ENTITY '{name}'; GET account_count() AS count;"),
+        format!("CREATE RATE {name}; GET account_count() AS count;"),
         "GET trial_balance(2024-01-01) AS report;".into(),
         "GET income_statement(2024-01-01,2024-01-31) AS report;".into(),
     ] {
@@ -171,15 +204,15 @@ fn postgres_timeout_cannot_acknowledge_an_aborted_transaction() {
     }
     // GET must isolate a real SQL failure in a savepoint. The earlier
     // creation can still be committed by the interactive caller.
-    let kept = uuid::Uuid::new_v4().simple().to_string();
+    let kept = format!("rate{}", uuid::Uuid::new_v4().simple());
     let mut manual = exec.begin_transaction(&mut ctx).unwrap();
     manual
-        .execute(&lexer::parse(&format!("CREATE ENTITY '{kept}'")).unwrap()[0])
+        .execute(&lexer::parse(&format!("CREATE RATE {kept}")).unwrap()[0])
         .unwrap();
     let query = lexer::parse("GET account_count() AS count").unwrap();
     assert!(manual.execute(&query[0]).is_err());
     manual.commit().unwrap();
-    assert!(storage.entity_exists(&kept));
+    assert!(has_rate(&kept));
 
     // Even if the low-level caller ignores an SQL failure, COMMIT must fail.
     let tx = storage.begin_transaction().unwrap();
@@ -188,9 +221,9 @@ fn postgres_timeout_cannot_acknowledge_an_aborted_transaction() {
         .is_err());
     assert!(storage.commit_transaction(tx).is_err());
     lock.rollback().unwrap();
-    assert!(!storage.entity_exists(&name));
-    run_batch(&exec, &mut ctx, &format!("CREATE ENTITY '{name}';"));
-    assert!(storage.entity_exists(&name));
+    assert!(!has_rate(&name));
+    run_batch(&exec, &mut ctx, &format!("CREATE RATE {name};"));
+    assert!(has_rate(&name));
 }
 
 backend_test!(
@@ -425,3 +458,52 @@ fn manual_postgres_rejects_writes_after_losing_its_session() {
         "lost session cannot commit a later write",
     );
 }
+
+backend_test!(
+    rollback_discarded_entity,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let discard = "BEGIN; CREATE ENTITY 'temp'; USE ENTITY 'temp'; ROLLBACK;";
+        for next in [
+            format!("{OPEN_BOOKS} {DEPOSIT}"),
+            "CREATE RATE RateX;".to_string(),
+            "GET account_count() AS n;".to_string(),
+        ] {
+            let script = lexer::parse(&format!("{discard} {next}")).unwrap();
+            let err = exec.execute_script(ctx, &script).unwrap_err();
+            assert_eq!(
+                dblentry::api::v1::mappers::map_evaluation_error(&err).code,
+                "ENTITY_NOT_FOUND"
+            );
+            assert_eq!(&*ctx.entity_id, "default");
+            assert_eq!(
+                run_batch(exec, ctx, "GET account_count() AS n;")[0].variables["n"],
+                DataValue::Int(0)
+            );
+        }
+        run_batch(exec, ctx, discard);
+        assert_eq!(&*ctx.entity_id, "default");
+        run_batch(
+            exec,
+            ctx,
+            &format!("{discard} USE ENTITY 'default'; {OPEN_BOOKS}"),
+        );
+        let created = run_batch(
+            exec,
+            ctx,
+            "BEGIN; CREATE ENTITY 'temp'; USE ENTITY 'temp'; COMMIT; GET account_count() AS n;",
+        );
+        assert_eq!(created.last().unwrap().variables["n"], DataValue::Int(0));
+        assert_eq!(&*ctx.entity_id, "temp");
+        // An existing selection survives a rollback, matching writer lock discovery.
+        run_batch(
+            exec,
+            ctx,
+            &format!("BEGIN; USE ENTITY 'default'; ROLLBACK; {DEPOSIT}"),
+        );
+        assert_money(
+            &run_batch(exec, ctx, CHECK_BANK)[0].variables["bank"],
+            "100",
+            "existing selection",
+        );
+    }
+);

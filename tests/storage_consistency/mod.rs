@@ -185,3 +185,47 @@ fn rate_declarations_postgres() {
     upgraded(open());
     reopened(open());
 }
+
+// Simulate records left by a writer that continued after rolling back CREATE ENTITY.
+const ORPHANS: &str = "
+    INSERT INTO accounts (id,account_type,entity_id) VALUES ('bank','asset','lostaccount');
+    INSERT INTO rate_definitions (id,entity_id) VALUES ('Price','lostrate');";
+
+fn check_reserved_names(store: &dyn StorageBackend) {
+    for name in ["lostaccount", "lostrate"] {
+        assert!(matches!(
+            store.create_entity(name),
+            Err(StorageError::EntityAlreadyExists(_))
+        ));
+        assert!(!store.try_entity_exists(name).unwrap());
+    }
+    store.create_entity("clean").unwrap();
+}
+
+#[test]
+fn orphan_names_sqlite() {
+    let path = std::env::temp_dir().join(format!("orphan-{}.db", uuid::Uuid::new_v4()));
+    let open = || dblentry_sqlite::SqliteStorage::new(path.to_str().unwrap()).unwrap();
+    drop(open());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(ORPHANS)
+        .unwrap();
+    check_reserved_names(&open());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore]
+fn orphan_names_postgres() {
+    if !postgres_available() {
+        return;
+    }
+    drop(setup_postgres());
+    let url = pg_connection_string();
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .batch_execute(ORPHANS)
+        .unwrap();
+    check_reserved_names(&dblentry_postgres::PostgresStorage::new(&url).unwrap());
+}

@@ -193,6 +193,7 @@ fn seed_lots(first: &str) -> (PostgresStorage, postgres::Client, String) {
     let db = PostgresStorage::new(&url).unwrap();
     let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let entity = uuid::Uuid::new_v4().to_string();
+    db.create_entity(&entity).unwrap();
     // Deliberately insert in reverse date order.
     client
         .execute(
@@ -311,7 +312,6 @@ fn dated_mutations_see_history_committed_while_waiting() {
     let day = time::Date::from_calendar_date(2024, time::Month::February, 1).unwrap();
     for operation in ["sale", "split", "credit"] {
         let (db, mut client, entity) = seed_lots("3");
-        db.create_entity(&entity).unwrap();
         for (name, rate) in [("fund", Some("Price")), ("cash", None)] {
             db.create_account(
                 &entity,
@@ -417,7 +417,6 @@ fn postgres_split_preserves_legacy_basis() {
         return;
     }
     let (db, mut client, entity) = seed_lots("1");
-    db.create_entity(&entity).unwrap();
     db.create_account(
         &entity,
         &dblentry_core::AccountExpression {
