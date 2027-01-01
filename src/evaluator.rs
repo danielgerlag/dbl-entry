@@ -274,12 +274,16 @@ impl ExpressionEvaluator {
         expression: &ast::BinaryExpression,
     ) -> Result<DataValue, EvaluationError> {
         let result = match expression {
-            ast::BinaryExpression::And(c1, c2) => DataValue::Bool(
-                self.evaluate_predicate(context, c1)? && self.evaluate_predicate(context, c2)?,
-            ),
-            ast::BinaryExpression::Or(c1, c2) => DataValue::Bool(
-                self.evaluate_predicate(context, c1)? || self.evaluate_predicate(context, c2)?,
-            ),
+            ast::BinaryExpression::And(c1, c2) | ast::BinaryExpression::Or(c1, c2) => {
+                // Validate both operands even when the first determines the result.
+                let left = self.evaluate_predicate(context, c1)?;
+                let right = self.evaluate_predicate(context, c2)?;
+                DataValue::Bool(if matches!(expression, ast::BinaryExpression::And(..)) {
+                    left && right
+                } else {
+                    left || right
+                })
+            }
             ast::BinaryExpression::Eq(e1, e2) | ast::BinaryExpression::Ne(e1, e2) => {
                 let same = equal(
                     &self.evaluate_expression(context, e1)?,

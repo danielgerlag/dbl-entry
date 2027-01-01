@@ -478,6 +478,8 @@ backend_test!(
             "$eligible",
             "NOT 1",
             "TRUE AND 1",
+            "FALSE AND 1",
+            "TRUE OR 'yes'",
             "FALSE OR 'yes'",
             "(balance(@bank,2024-01-01) * '2') IS NULL",
             "(TRUE - 2) IS NULL",
