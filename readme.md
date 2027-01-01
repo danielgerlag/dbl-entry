@@ -192,8 +192,8 @@ cache. When authentication is disabled, all clients share one key namespace.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/health` | Liveness check |
-| `GET` | `/ready` | Readiness check |
+| `GET` | `/health` | Liveness check independent of storage |
+| `GET` | `/ready` | Returns 200 if the default entity can be read within two seconds, otherwise 503 |
 | `GET` | `/metrics` | Prometheus metrics |
 
 ### gRPC API
