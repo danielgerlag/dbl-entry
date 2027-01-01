@@ -43,6 +43,7 @@ macro_rules! backend_test {
 
 mod postgres_pool;
 mod precision;
+mod receipts;
 
 fn register_functions(
     registry: &FunctionRegistry,

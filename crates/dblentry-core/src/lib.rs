@@ -5,6 +5,7 @@
 
 pub mod decimal;
 pub mod models;
+pub mod receipts;
 pub mod storage;
 pub mod transactions;
 

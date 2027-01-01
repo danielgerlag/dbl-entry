@@ -1,3 +1,4 @@
+mod receipts;
 use dblentry_core::decimal::SplitRatio;
 use dblentry_core::transactions::{SessionLock, SqlTransactions};
 use std::{
@@ -115,6 +116,14 @@ impl SqliteStorage {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS dblentry_receipts (
+                request_key TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                response TEXT,
+                expires_at BIGINT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS dblentry_receipts_expiry ON dblentry_receipts(expires_at);
+
             CREATE TABLE IF NOT EXISTS entities (
                 id TEXT PRIMARY KEY
             );
@@ -299,6 +308,10 @@ fn data_value_to_str(dv: &DataValue) -> String {
 impl StorageBackend for SqliteStorage {
     fn session_lock(&self) -> &SessionLock {
         &self.session
+    }
+
+    fn request_log(&self) -> Option<&dyn dblentry_core::receipts::RequestLog> {
+        Some(self)
     }
 
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {

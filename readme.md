@@ -154,6 +154,22 @@ Response:
 }
 ```
 
+### Retrying a script
+
+Send a unique, nonempty `Idempotency-Key` with `POST /api/v1/fql`. Retry with the
+same API key, exact script bytes, and response mode (structured JSON or text).
+For 24 hours a successful retry returns HTTP 208 with the original response
+and echoes the key. A different script or mode returns 409. Concurrent requests
+can wait for the first commit or receive 409 while it is in progress. A failed
+or rolled-back script leaves the key available for another attempt.
+
+SQLite and PostgreSQL save the response in the ledger transaction, so another
+server using the same database can replay it after a restart. Protect the
+database and its backups as you would the returned data. Expired responses
+are cleaned up every five minutes. The memory backend only remembers keys for
+the current process. Upgrading cannot recover keys from an older in-memory
+cache. When authentication is disabled, all clients share one key namespace.
+
 ### REST API
 
 | Method | Endpoint | Description |
