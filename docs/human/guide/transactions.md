@@ -66,7 +66,9 @@ println!("{result}");
 tx.commit()?;
 ```
 
-Call `tx.rollback()` to cancel. Dropping the handle also rolls back, including when `?` returns early. A failed write leaves earlier statements pending if you handle the error and continue. The caller’s context updates only on commit.
+Call `tx.rollback()` to cancel. Dropping the handle also rolls back, including when `?` returns early. A recoverable statement error leaves earlier statements pending. If the database rolls back the transaction or loses the connection, discard the handle and start again. The caller’s context updates only on commit.
+
+An interactive handle can write only to the entity selected when it opened. You can use `USE ENTITY` to read another entity. Submit multi-entity writes together with `execute_script` so PostgreSQL can lock all affected entities in order. PostgreSQL interactive transactions use a repeatable-read snapshot. If a concurrent update causes a serialization failure, roll back and retry the entire transaction.
 
 Keep the handle on one thread and use it for all operations in the transaction. Independent calls through the executor on that thread return an error while the session is open. Other threads sharing a memory or SQLite store wait for the session to end. Finish the transaction before waiting for those threads. PostgreSQL uses separate pooled connections.
 

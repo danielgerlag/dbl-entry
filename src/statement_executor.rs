@@ -145,8 +145,32 @@ pub struct ManualTransaction<'a> {
 }
 
 impl ManualTransaction<'_> {
-    /// A failed write rolls back its own changes. Earlier work stays pending.
+    /// A recoverable error rolls back the failing statement. If the database
+    /// discards the transaction, the handle rejects all further statements.
     pub fn execute(&mut self, statement: &Statement) -> Result<ExecutionResult, EvaluationError> {
+        let id = self
+            .script
+            .outer
+            .ok_or(crate::storage::StorageError::NoActiveTransaction)?;
+        if !self.script.storage.is_current_transaction(id) {
+            return Err(crate::storage::StorageError::NoActiveTransaction.into());
+        }
+        if matches!(statement, Statement::Get(_) | Statement::UseEntity(_)) {
+            // A PostgreSQL read error can abort the transaction too. Keep the
+            // original snapshot and isolate the error inside a savepoint.
+            return self
+                .executor
+                .transaction_inner(&mut self.script.context, None, |_, ctx| {
+                    self.executor
+                        .execute_statement(ctx, statement)
+                        .map(TransactionOutcome::Commit)
+                });
+        }
+        if self.script.context.entity_id != self.caller.entity_id {
+            return Err(EvaluationError::InvalidArgument(
+                "manual transactions can write only to the initial entity. Use execute_script for multiple entities".into(),
+            ));
+        }
         self.executor
             .execute_one(&mut self.script.context, statement)
     }
@@ -198,12 +222,18 @@ impl StatementExecutor {
 
     /// Open a transaction spanning multiple interactive statements. The
     /// returned handle owns the session until commit, rollback or drop.
+    /// Writes are limited to the initial entity to avoid acquiring another
+    /// entity lock after the shared sequence lock. Use execute_script when
+    /// multiple write entities must be locked together.
     pub fn begin_transaction<'a>(
         &'a self,
         context: &'a mut ExecutionContext,
     ) -> Result<ManualTransaction<'a>, EvaluationError> {
         self.require_free_session()?;
         let script = self.start_transaction(context)?;
+        // Establish PostgreSQL's repeatable-read snapshot before any queries.
+        // Individual writes still acquire the initial entity's writer lock.
+        self.storage.prepare_script(&[])?;
         Ok(ManualTransaction {
             executor: self,
             caller: context,

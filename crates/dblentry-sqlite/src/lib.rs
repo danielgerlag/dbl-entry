@@ -91,6 +91,16 @@ impl SqliteStorage {
         Ok(storage)
     }
 
+    // SQLite can roll back the entire transaction on a statement error.
+    // Never open a top-level SAVEPOINT under a stale outer transaction ID.
+    fn transaction_stack(&self) -> std::sync::MutexGuard<'_, SqlTransactions> {
+        let mut stack = self.transactions.lock().unwrap();
+        if stack.is_active() && self.conn.lock().unwrap().is_autocommit() {
+            *stack = SqlTransactions::default();
+        }
+        stack
+    }
+
     fn execute_boundary(&self, sql: &str) -> Result<(), StorageError> {
         tracing::debug!(sql, "Executing transaction boundary");
         self.conn
@@ -926,27 +936,26 @@ impl StorageBackend for SqliteStorage {
         .collect()
     }
 
+    fn is_current_transaction(&self, id: TransactionId) -> bool {
+        let _session = self.session.lock();
+        self.transaction_stack().is_current(id)
+    }
+
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
         let _session = self.session.lock();
-        self.transactions
-            .lock()
-            .unwrap()
+        self.transaction_stack()
             .begin(|sql| self.execute_boundary(sql))
     }
 
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
         let _session = self.session.lock();
-        self.transactions
-            .lock()
-            .unwrap()
+        self.transaction_stack()
             .finish(tx_id, true, |sql| self.execute_boundary(sql))
     }
 
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
         let _session = self.session.lock();
-        self.transactions
-            .lock()
-            .unwrap()
+        self.transaction_stack()
             .finish(tx_id, false, |sql| self.execute_boundary(sql))
     }
 

@@ -164,6 +164,13 @@ pub trait StorageBackend: Send + Sync {
         Ok(self.list_rates(entity_id))
     }
 
+    /// Interactive handles must verify that their original transaction is
+    /// still current after a database error. Stores without this support
+    /// can still execute complete scripts.
+    fn is_current_transaction(&self, _id: TransactionId) -> bool {
+        false
+    }
+
     /// Low-level boundary for a caller that owns the session. Hold script_lock
     /// (when present) through commit or rollback and stay on the same thread.
     fn begin_transaction(&self) -> Result<TransactionId, StorageError>;

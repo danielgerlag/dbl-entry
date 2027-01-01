@@ -935,6 +935,10 @@ impl StorageBackend for PostgresStorage {
             .collect())
     }
 
+    fn is_current_transaction(&self, id: TransactionId) -> bool {
+        self.pool.is_current(id)
+    }
+
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
         self.pool.begin()
     }

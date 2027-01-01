@@ -16,6 +16,10 @@ impl SqlTransactions {
         !self.stack.is_empty()
     }
 
+    pub fn is_current(&self, id: TransactionId) -> bool {
+        self.stack.last() == Some(&id)
+    }
+
     pub fn begin(
         &mut self,
         execute: impl FnOnce(&str) -> Result<(), StorageError>,
@@ -39,7 +43,7 @@ impl SqlTransactions {
         commit: bool,
         execute: impl FnOnce(&str) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        if self.stack.last() != Some(&id) {
+        if !self.is_current(id) {
             return Err(StorageError::NoActiveTransaction);
         }
         // ROLLBACK TO leaves the named savepoint active on both engines.
