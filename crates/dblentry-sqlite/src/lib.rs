@@ -352,9 +352,14 @@ impl StorageBackend for SqliteStorage {
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
+        // Reserve names with orphaned books or rates left by older writers.
         let inserted = conn
             .execute(
-                "INSERT OR IGNORE INTO entities (id) VALUES (?1)",
+                "INSERT INTO entities (id) SELECT ?1
+                 WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE entity_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM rate_definitions WHERE entity_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM rates WHERE entity_id = ?1)
+                 ON CONFLICT (id) DO NOTHING",
                 params![entity_id],
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
@@ -410,6 +415,7 @@ impl StorageBackend for SqliteStorage {
         account: &AccountExpression,
     ) -> Result<(), StorageError> {
         let _session = self.session.lock();
+        self.require_entity(entity_id)?;
         let conn = self.conn.lock().unwrap();
         let unit_rate_id = account.unit_rate_id.as_ref().map(|s| s.to_string());
         let rows = conn.execute(
@@ -425,6 +431,7 @@ impl StorageBackend for SqliteStorage {
 
     fn create_rate(&self, entity_id: &str, rate: &CreateRateCommand) -> Result<(), StorageError> {
         let _session = self.session.lock();
+        self.require_entity(entity_id)?;
         self.conn
             .lock()
             .unwrap()
@@ -438,6 +445,7 @@ impl StorageBackend for SqliteStorage {
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
         let _session = self.session.lock();
+        self.require_entity(entity_id)?;
         let conn = self.conn.lock().unwrap();
         let changed = conn
             .execute(
@@ -482,6 +490,7 @@ impl StorageBackend for SqliteStorage {
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
         let _session = self.session.lock();
+        self.require_entity(entity_id)?;
         command.validate_balance()?;
         command
             .validate_unit_accounts(|id| Ok(self.try_get_unit_rate_id(entity_id, id)?.is_some()))?;
@@ -1103,6 +1112,7 @@ impl StorageBackend for SqliteStorage {
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) -> Result<dblentry_core::depletion::Sale, StorageError> {
         let _session = self.session.lock();
+        self.require_entity(entity_id)?;
         let mut connection = self.conn.lock().unwrap();
         let tx = connection
             .savepoint()
@@ -1148,6 +1158,7 @@ impl StorageBackend for SqliteStorage {
         let ratio = SplitRatio::new(new_units, old_units)?;
         let filters = dimension.cloned().into_iter().collect();
         let _session = self.session.lock();
+        self.require_entity(entity_id)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .savepoint()

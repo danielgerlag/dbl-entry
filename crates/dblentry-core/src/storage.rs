@@ -113,6 +113,15 @@ pub trait StorageBackend: Send + Sync {
         Ok(self.entity_exists(entity_id))
     }
 
+    /// Guard direct mutations as well as writes from an FQL script.
+    fn require_entity(&self, entity_id: &str) -> Result<(), StorageError> {
+        if self.try_entity_exists(entity_id)? {
+            Ok(())
+        } else {
+            Err(StorageError::EntityNotFound(entity_id.to_string()))
+        }
+    }
+
     // All data operations scoped by entity_id
     fn create_account(
         &self,

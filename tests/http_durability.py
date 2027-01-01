@@ -320,6 +320,15 @@ def main():
         with server(args.binary, backend, directory) as port:
             if args.phase == "write":
                 exercise(port, entity)
+                check_http(port, "/api/v1/fql",
+                           f"BEGIN; CREATE ENTITY '{entity}gone'; USE ENTITY '{entity}gone'; ROLLBACK; "
+                           f"CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY; {POST}", 404)
+            else:
+                check_http(port, "/api/v1/fql", f"USE ENTITY '{entity}gone';", 404)
+                fresh = request(port, f"CREATE ENTITY '{entity}gone'; USE ENTITY '{entity}gone'; "
+                                      "GET account_count() AS n;")
+                if fresh["results"][0]["value"]["value"] != 0:
+                    raise AssertionError(fresh)
             verify_retries(args, backend, directory, port, entity)
             check_batches(port, entity + backend, args.phase, directory)
             result = request(port, f"USE ENTITY '{entity}'; GET balance(@bank, 2024-12-31) AS bank;")

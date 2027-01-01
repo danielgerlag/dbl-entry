@@ -55,6 +55,22 @@ fn direct(storage: Arc<dyn StorageBackend>) {
             },
         ],
     };
+    let absent = format!("{name}missing");
+    let rate = dblentry_core::CreateRateCommand { id: "Price".into() };
+    let account = dblentry_core::AccountExpression {
+        id: "bank".into(),
+        account_type: dblentry_core::AccountType::Asset,
+        unit_rate_id: None,
+    };
+    for result in [
+        storage.create_account(&absent, &account),
+        storage.create_rate(&absent, &rate),
+        storage.create_journal(&absent, &journal),
+    ] {
+        assert!(
+            matches!(result, Err(dblentry_core::StorageError::EntityNotFound(id)) if id == absent)
+        );
+    }
     assert!(storage.create_journal(&name, &journal).is_err());
     let tx = storage.begin_transaction().unwrap();
     assert!(storage.create_journal(&name, &journal).is_err());
@@ -425,3 +441,52 @@ fn manual_postgres_rejects_writes_after_losing_its_session() {
         "lost session cannot commit a later write",
     );
 }
+
+backend_test!(
+    rollback_discarded_entity,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let discard = "BEGIN; CREATE ENTITY 'temp'; USE ENTITY 'temp'; ROLLBACK;";
+        for next in [
+            format!("{OPEN_BOOKS} {DEPOSIT}"),
+            "CREATE RATE RateX;".to_string(),
+            "GET account_count() AS n;".to_string(),
+        ] {
+            let script = lexer::parse(&format!("{discard} {next}")).unwrap();
+            let err = exec.execute_script(ctx, &script).unwrap_err();
+            assert_eq!(
+                dblentry::api::v1::mappers::map_evaluation_error(&err).code,
+                "ENTITY_NOT_FOUND"
+            );
+            assert_eq!(&*ctx.entity_id, "default");
+            assert_eq!(
+                run_batch(exec, ctx, "GET account_count() AS n;")[0].variables["n"],
+                DataValue::Int(0)
+            );
+        }
+        run_batch(exec, ctx, discard);
+        assert_eq!(&*ctx.entity_id, "default");
+        run_batch(
+            exec,
+            ctx,
+            &format!("{discard} USE ENTITY 'default'; {OPEN_BOOKS}"),
+        );
+        let created = run_batch(
+            exec,
+            ctx,
+            "BEGIN; CREATE ENTITY 'temp'; USE ENTITY 'temp'; COMMIT; GET account_count() AS n;",
+        );
+        assert_eq!(created.last().unwrap().variables["n"], DataValue::Int(0));
+        assert_eq!(&*ctx.entity_id, "temp");
+        // An existing selection survives a rollback, matching writer lock discovery.
+        run_batch(
+            exec,
+            ctx,
+            &format!("BEGIN; USE ENTITY 'default'; ROLLBACK; {DEPOSIT}"),
+        );
+        assert_money(
+            &run_batch(exec, ctx, CHECK_BANK)[0].variables["bank"],
+            "100",
+            "existing selection",
+        );
+    }
+);

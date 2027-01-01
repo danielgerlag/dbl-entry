@@ -324,11 +324,7 @@ impl StatementExecutor {
                 SetCommand::Rate(r) => self.set_rate(context, r)?,
             },
             Statement::UseEntity(name) => {
-                if !self.storage.try_entity_exists(name)? {
-                    return Err(EvaluationError::StorageError(
-                        crate::storage::StorageError::EntityNotFound(name.to_string()),
-                    ));
-                }
+                self.storage.require_entity(name)?;
                 context.entity_id = name.clone();
                 tracing::debug!("Switched to entity: {}", name);
                 ExecutionResult::new()
@@ -397,10 +393,44 @@ impl StatementExecutor {
         context: &mut ExecutionContext,
         statements: &[Statement],
     ) -> Result<Vec<ExecutionResult>, EvaluationError> {
-        statements
-            .iter()
-            .map(|statement| self.execute_statement(context, statement))
-            .collect()
+        let mut results = Vec::with_capacity(statements.len());
+        let mut block_start = 0;
+        let mut previous = context.entity_id.clone();
+        let mut discarded: Option<String> = None;
+        for (index, statement) in statements.iter().enumerate() {
+            match statement {
+                Statement::Begin => {
+                    block_start = index + 1;
+                    previous = context.entity_id.clone();
+                }
+                Statement::UseEntity(_) => discarded = None,
+                Statement::Create(CreateCommand::Entity(_))
+                | Statement::Commit
+                | Statement::Rollback => {}
+                _ => {
+                    if let Some(name) = &discarded {
+                        return Err(
+                            crate::storage::StorageError::EntityNotFound(name.clone()).into()
+                        );
+                    }
+                }
+            }
+            results.push(self.execute_statement(context, statement)?);
+            if matches!(statement, Statement::Rollback) {
+                // Check the discarded block itself. A concurrent creator could
+                // already have reused this name by the time we query storage.
+                let removed = statements[block_start..index].iter().any(|s| {
+                    matches!(s, Statement::Create(CreateCommand::Entity(name)) if name == &context.entity_id)
+                });
+                if removed {
+                    // Return a live context to the caller, but never silently
+                    // redirect the rest of this script to the previous book.
+                    discarded = Some(context.entity_id.to_string());
+                    context.entity_id = previous.clone();
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// Include any request receipt in the same commit as the script.
