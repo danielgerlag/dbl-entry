@@ -162,12 +162,21 @@ fn postgres_timeout_cannot_acknowledge_an_aborted_transaction() {
     };
     let storage = Arc::new(PostgresStorage::with_pool_size(&url, 1).unwrap());
     let (exec, mut ctx) = setup_with_storage(storage.clone());
-    let name = uuid::Uuid::new_v4().simple().to_string();
+    // CREATE ENTITY now checks accounts for orphan rows. Use a rate so
+    // the write succeeds and only the subsequent read hits the table lock.
+    let name = format!("rate{}", uuid::Uuid::new_v4().simple());
+    let has_rate = |id: &str| {
+        storage
+            .try_list_rates("default")
+            .unwrap()
+            .iter()
+            .any(|rate| rate.as_ref() == id)
+    };
     let mut lock = blocker.transaction().unwrap();
     lock.batch_execute("LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE")
         .unwrap();
     for query in [
-        format!("CREATE ENTITY '{name}'; GET account_count() AS count;"),
+        format!("CREATE RATE {name}; GET account_count() AS count;"),
         "GET trial_balance(2024-01-01) AS report;".into(),
         "GET income_statement(2024-01-01,2024-01-31) AS report;".into(),
     ] {
@@ -187,15 +196,15 @@ fn postgres_timeout_cannot_acknowledge_an_aborted_transaction() {
     }
     // GET must isolate a real SQL failure in a savepoint. The earlier
     // creation can still be committed by the interactive caller.
-    let kept = uuid::Uuid::new_v4().simple().to_string();
+    let kept = format!("rate{}", uuid::Uuid::new_v4().simple());
     let mut manual = exec.begin_transaction(&mut ctx).unwrap();
     manual
-        .execute(&lexer::parse(&format!("CREATE ENTITY '{kept}'")).unwrap()[0])
+        .execute(&lexer::parse(&format!("CREATE RATE {kept}")).unwrap()[0])
         .unwrap();
     let query = lexer::parse("GET account_count() AS count").unwrap();
     assert!(manual.execute(&query[0]).is_err());
     manual.commit().unwrap();
-    assert!(storage.entity_exists(&kept));
+    assert!(has_rate(&kept));
 
     // Even if the low-level caller ignores an SQL failure, COMMIT must fail.
     let tx = storage.begin_transaction().unwrap();
@@ -204,9 +213,9 @@ fn postgres_timeout_cannot_acknowledge_an_aborted_transaction() {
         .is_err());
     assert!(storage.commit_transaction(tx).is_err());
     lock.rollback().unwrap();
-    assert!(!storage.entity_exists(&name));
-    run_batch(&exec, &mut ctx, &format!("CREATE ENTITY '{name}';"));
-    assert!(storage.entity_exists(&name));
+    assert!(!has_rate(&name));
+    run_batch(&exec, &mut ctx, &format!("CREATE RATE {name};"));
+    assert!(has_rate(&name));
 }
 
 backend_test!(
