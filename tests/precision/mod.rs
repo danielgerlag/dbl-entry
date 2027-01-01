@@ -310,3 +310,164 @@ backend_test!(
         assert_money(&result[0].variables["remaining"], "0", "successful retry");
     }
 );
+
+backend_test!(
+    balance_threshold_and_conditional_posting,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let rows = run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{OPEN_BOOKS}
+            CREATE ACCOUNT @fee EXPENSE;
+            CREATE JOURNAL 2024-01-01, 12000, 'Opening' DEBIT @bank, CREDIT @equity;
+            GET CASE WHEN balance(@bank, 2024-01-01) > 10000 THEN 'Healthy'
+                WHEN balance(@bank, 2024-01-01) > 0 THEN 'Low'
+                ELSE 'Overdrawn' END AS status;
+            CREATE JOURNAL 2024-01-02,
+                CASE WHEN balance(@bank, 2024-01-01) > 10000 THEN 100 ELSE 1 END,
+                'Fee' DEBIT @fee, CREDIT @bank;
+            GET balance(@fee, 2024-12-31) AS fee, balance(@bank, 2024-12-31) AS bank;"
+            ),
+        );
+        let report = &rows[rows.len() - 3].variables;
+        assert_eq!(report["status"], DataValue::String("Healthy".into()));
+        let balances = &rows.last().unwrap().variables;
+        assert_money(&balances["fee"], "100", "conditional fee");
+        assert_money(&balances["bank"], "11900", "after fee");
+    }
+);
+
+backend_test!(
+    exact_numeric_comparisons,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        for expression in [
+            "12.0 = 12",
+            "12 = 12.0",
+            "12.5 != 12",
+            "12 <> 12.5",
+            "12.5 > 12",
+            "12 > 11.5",
+            "11.5 < 12",
+            "12 < 12.5",
+            "12.0 <= 12",
+            "12 <= 12.0",
+            "12.0 >= 12",
+            "12 >= 12.0",
+            "9007199254740993 > 9007199254740992.0",
+            "12.0 IN [1, 12]",
+            "12 IN [1.5, 12.0]",
+            "[1] IN [[1]]",
+            "CASE [1] WHEN [1] THEN TRUE ELSE FALSE END",
+            "CASE 12.0 WHEN 12 THEN TRUE ELSE FALSE END",
+            "CASE 12 WHEN 12.0 THEN TRUE ELSE FALSE END",
+        ] {
+            let rows = run_batch(exec, ctx, &format!("GET {expression} AS result"));
+            assert_eq!(
+                rows[0].variables["result"],
+                DataValue::Bool(true),
+                "{expression}"
+            );
+        }
+        for expression in [
+            "12.0 > 12",
+            "12 != 12.0",
+            "12.5 IN [12, 13]",
+            "[1] IN [[2]]",
+            "12 = 12.5",
+        ] {
+            let rows = run_batch(exec, ctx, &format!("GET {expression} AS result"));
+            assert_eq!(
+                rows[0].variables["result"],
+                DataValue::Bool(false),
+                "{expression}"
+            );
+        }
+        for expression in [
+            "12 < '13'",
+            "12.0 = TRUE",
+            "1 IN ['one']",
+            "CASE 1 WHEN 'x' THEN 1 ELSE 0 END",
+        ] {
+            let statements = lexer::parse(&format!("GET {expression} AS result")).unwrap();
+            assert!(
+                matches!(
+                    exec.execute_script(ctx, &statements),
+                    Err(dblentry::evaluator::EvaluationError::InvalidType)
+                ),
+                "{expression}"
+            );
+        }
+    }
+);
+
+backend_test!(
+    overflow_rolls_back_the_whole_posting_batch,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, OPEN_BOOKS);
+        for expression in [
+            "4000000000 * 3000000000",
+            "9223372036854775807 + 1",
+            "-9223372036854775808 - 1",
+            "-9223372036854775808 / -1",
+            "-9223372036854775808 % -1",
+            "abs(-9223372036854775808)",
+            "2 ^ 63",
+            "2 ^ 4294967296",
+            "79228162514264337593543950335.0 / 0.1",
+            "10 / 0.0000000000000000000000000001",
+            "10.0 ^ 100",
+        ] {
+            let statements = lexer::parse(&format!(
+                "{DEPOSIT}
+                CREATE JOURNAL 2024-01-02, {expression}, 'Overflow' DEBIT @bank, CREDIT @equity;"
+            ))
+            .unwrap();
+            let err = exec.execute_script(ctx, &statements).expect_err(expression);
+            assert!(err.to_string().contains("overflow"), "{expression}: {err}");
+            let check = run_batch(exec, ctx, CHECK_BANK);
+            assert_money(&check[0].variables["bank"], "0", expression);
+        }
+        for (base, exp, expected) in [
+            (0, 4294967296_i64, 0),
+            (1, 4294967296, 1),
+            (-1, 4294967296, 1),
+            (-1, 4294967297, -1),
+        ] {
+            let rows = run_batch(exec, ctx, &format!("GET ({base}) ^ {exp} AS result"));
+            assert_eq!(rows[0].variables["result"], DataValue::Int(expected));
+        }
+        for expr in ["1 / 0", "1 % 0.0", "1.0 / 0", "1.0 % 0.0", "0 ^ -1"] {
+            let stmt = lexer::parse(&format!("GET {expr} AS result")).unwrap();
+            assert!(
+                matches!(
+                    exec.execute_script(ctx, &stmt),
+                    Err(dblentry::evaluator::EvaluationError::DivideByZero)
+                ),
+                "{expr}"
+            );
+        }
+        for places in ["-1", "4294967296"] {
+            let stmt = lexer::parse(&format!("GET round(1.25, {places}) AS result")).unwrap();
+            assert!(
+                matches!(
+                    exec.execute_script(ctx, &stmt),
+                    Err(dblentry::evaluator::EvaluationError::InvalidArgument(_))
+                ),
+                "{places}"
+            );
+        }
+        let rows = run_batch(exec, ctx, &format!("
+            GET 9223372036854775806 + 1 AS high, -9223372036854775807 - 1 AS low, 7 / 2 AS quotient;
+            CREATE JOURNAL 2024-01-01, 4000000000.0 * 3000000000, 'Exact' DEBIT @bank, CREDIT @equity;
+            {CHECK_BANK}"));
+        assert_eq!(rows[0].variables["high"], DataValue::Int(i64::MAX));
+        assert_eq!(rows[0].variables["low"], DataValue::Int(i64::MIN));
+        assert_eq!(rows[0].variables["quotient"], DataValue::Int(3));
+        assert_money(
+            &rows.last().unwrap().variables["bank"],
+            "12000000000000000000",
+            "exact decimal",
+        );
+    }
+);

@@ -58,6 +58,11 @@ jobs:
       - name: Build release
         run: cargo build --release
 
+      - name: Release integration tests on all backends
+        env:
+          DBLENTRY_TEST_POSTGRES_URL: host=localhost user=dblentry password=dblentry dbname=dblentry
+        run: cargo test --release --locked --test integration_tests -- --include-ignored --test-threads=1
+
       - name: Verify concurrent HTTP commits across server and database restarts
         env:
           DBLENTRY_TEST_POSTGRES_URL: host=localhost user=dblentry password=dblentry dbname=dblentry

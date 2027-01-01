@@ -318,7 +318,8 @@ impl ScalarFunction for Round {
         };
 
         let places = match args.get(1) {
-            Some(DataValue::Int(n)) => *n as u32,
+            Some(DataValue::Int(n)) => u32::try_from(*n)
+                .map_err(|_| EvaluationError::InvalidArgument("decimal_places".into()))?,
             None => 2, // default to 2 decimal places
             _ => {
                 return Err(EvaluationError::InvalidArgument(
@@ -342,7 +343,9 @@ impl ScalarFunction for Abs {
     ) -> Result<DataValue, EvaluationError> {
         match args.first() {
             Some(DataValue::Money(m)) => Ok(DataValue::Money(m.abs())),
-            Some(DataValue::Int(i)) => Ok(DataValue::Int(i.abs())),
+            Some(DataValue::Int(i)) => Ok(DataValue::Int(
+                i.checked_abs().ok_or_else(crate::evaluator::overflow)?,
+            )),
             _ => Err(EvaluationError::InvalidArgument("value".to_string())),
         }
     }
