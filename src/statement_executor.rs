@@ -1,9 +1,5 @@
 use dblentry_core::decimal::{add_amount, multiply_amount};
-use std::{
-    collections::{BTreeMap, HashMap},
-    fmt::Display,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt::Display, sync::Arc};
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -821,7 +817,9 @@ impl StatementExecutor {
             start_date,
             end_date,
         )?;
-        let mut positions = HashMap::new();
+        // Order by the same (type, canonical value) used to persist dimensions.
+        // This keeps 1, 1.0 and '1' distinct and fixes same-day journal order.
+        let mut positions = BTreeMap::new();
         let mut dt = start_date;
         while dt <= end_date {
             let rate = self
@@ -831,13 +829,13 @@ impl StatementExecutor {
                 for (key, amount) in changes {
                     if !amount.is_zero() {
                         let position = positions
-                            .entry(key)
-                            .or_insert((Decimal::ZERO, Decimal::ZERO));
-                        position.0 = add_amount(position.0, amount)?;
+                            .entry(dblentry_core::dimensions::encode(&key)?)
+                            .or_insert((key, Decimal::ZERO, Decimal::ZERO));
+                        position.1 = add_amount(position.1, amount)?;
                     }
                 }
             }
-            for (balance, accrued) in positions.values_mut() {
+            for (_, balance, accrued) in positions.values_mut() {
                 // Simple interest never earns interest within this accrual.
                 let principal = match accrue.compounding {
                     None => Some(*balance),
@@ -861,7 +859,10 @@ impl StatementExecutor {
             };
         }
 
-        for (dimension_value, (_, amount)) in positions {
+        // Expressions may read balances that these journals will change.
+        // Evaluate and validate every group before posting any of them.
+        let mut journals = Vec::with_capacity(positions.len());
+        for (dimension_value, _, amount) in positions.into_values() {
             let amount = amount.round_dp(2);
             if amount.is_zero() {
                 continue;
@@ -884,6 +885,9 @@ impl StatementExecutor {
                 dimensions,
             };
             journal.validate_generated_amount()?;
+            journals.push(journal);
+        }
+        for journal in journals {
             self.storage.create_journal(&context.entity_id, &journal)?;
             result.journals_created += 1;
         }

@@ -591,3 +591,71 @@ backend_test!(
         }
     }
 );
+
+backend_test!(
+    grouped_accrual_snapshot,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let accrue = "ACCRUE @cash FROM 2024-01-01 TO 2024-01-01 WITH RATE Daily BY Client
+            INTO JOURNAL 2024-02-01, 'interest' DEBIT @cash,
+            CREDIT @income CASE WHEN balance(@income,2024-02-01) = 0 THEN (100%) ELSE 0 END,
+            CREDIT @extra CASE WHEN balance(@income,2024-02-01) = 0 THEN 0 ELSE (100%) END;";
+        for (name, keys) in [
+            ("forward", ["1", "1.0", "'1'"]),
+            ("reverse", ["'1'", "1.0", "1"]),
+        ] {
+            let mut script = format!(
+                "CREATE ENTITY '{name}'; USE ENTITY '{name}'; {BOOK}
+                CREATE ACCOUNT @extra INCOME; CREATE ACCOUNT @capital EQUITY;
+                CREATE RATE Daily; SET RATE Daily 0.1 2024-01-01;"
+            );
+            for key in keys {
+                let amount = match key {
+                    "1" => 10,
+                    "1.0" => 20,
+                    _ => 30,
+                };
+                script.push_str(&format!(
+                    "CREATE JOURNAL 2024-01-01, {amount}, 'opening'
+                    FOR Client={key} DEBIT @cash, CREDIT @capital;"
+                ));
+            }
+            run_batch(exec, ctx, &script);
+            let failed = accrue.replace("THEN (100%)", "THEN 1");
+            assert!(exec
+                .execute_script(ctx, &lexer::parse(&failed).unwrap())
+                .is_err());
+            assert_eq!(run_batch(exec, ctx, accrue)[0].journals_created, 3);
+            let rows = run_batch(
+                exec,
+                ctx,
+                "GET balance(@income,2024-02-01) AS total,
+                balance(@extra,2024-02-01) AS other,
+                balance(@income,2024-02-01,Client=1) AS num,
+                balance(@income,2024-02-01,Client=1.0) AS money,
+                balance(@income,2024-02-01,Client='1') AS text,
+                statement(@income,2024-02-01,2024-02-01) AS entries;",
+            );
+            let vars = &rows[0].variables;
+            for (key, amount) in [
+                ("total", "6"),
+                ("other", "0"),
+                ("num", "1"),
+                ("money", "2"),
+                ("text", "3"),
+            ] {
+                assert_money(&vars[key], amount, key);
+            }
+            let DataValue::Statement(entries) = &vars["entries"] else {
+                panic!("expected statement")
+            };
+            assert_eq!(
+                entries.iter().map(|row| row.amount).collect::<Vec<_>>(),
+                vec![Decimal::ONE, Decimal::from(2), Decimal::from(3)]
+            );
+            // A later statement sees the completed first accrual.
+            run_batch(exec, ctx, accrue);
+            let rows = run_batch(exec, ctx, "GET balance(@extra,2024-02-01) AS other;");
+            assert_money(&rows[0].variables["other"], "6", "next statement");
+        }
+    }
+);
