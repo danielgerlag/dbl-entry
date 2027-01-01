@@ -135,3 +135,22 @@ pub(crate) fn proportional(
     }
     Ok(result)
 }
+
+/// Round the cumulative allocation once, keeping intermediate products wide.
+/// The last period receives the exact balance, even for sub-cent totals.
+pub fn distribution_target(
+    total: Decimal,
+    elapsed: i64,
+    weight: i64,
+) -> Result<Decimal, StorageError> {
+    if weight <= 0 || !(0..=weight).contains(&elapsed) {
+        return Err(StorageError::Other("invalid distribution weights".into()));
+    }
+    if elapsed == weight {
+        return Ok(total);
+    }
+    let target = (wide(total) * BigDecimal::from(elapsed) / BigDecimal::from(weight))
+        .with_scale_round(2, bigdecimal::RoundingMode::HalfEven);
+    let rounded = decimal_value(&target.normalized().to_plain_string())?;
+    Ok(rounded.clamp(total.min(Decimal::ZERO), total.max(Decimal::ZERO)))
+}

@@ -63,7 +63,7 @@ GET trial_balance(2024-12-31) AS tb;
 
 ### `income_statement()`
 
-Returns income and expense account changes over a date range.
+Returns income and expense account changes including both the start and end dates.
 
 ```sql
 GET income_statement(2024-01-01, 2024-12-31) AS pnl;
