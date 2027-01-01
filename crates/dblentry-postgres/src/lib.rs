@@ -483,6 +483,7 @@ impl StorageBackend for PostgresStorage {
                 leg,
                 LedgerEntryCommand::Debit { units: Some(_), .. }
                     | LedgerEntryCommand::Credit { units: Some(_), .. }
+                    | LedgerEntryCommand::SaleCredit { .. }
             )
         }) {
             self.prepare_script(&[entity_id])?;

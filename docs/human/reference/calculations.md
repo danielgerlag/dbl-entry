@@ -39,6 +39,12 @@ For 0.06 over ten equal periods, the installments in cents are 1, 0, 1, 0, 1, 1,
 
 ## Inventory
 
+Each dimension key may occur only once in a `FOR` clause. Repeated keys reject the script, including repetitions with identical values.
+
+Ordinary journal entries on a unit account require a quantity and price. Post fees to a separate expense account. Both `PROCEEDS` and `GAIN_LOSS` must name existing accounts without unit tracking. Only the generated carrying-cost credit from `SELL` uses the lots already removed by the sale.
+
+Unrealized gain uses the units and total remaining cost of the same open lots at the requested date and dimensions. This calculation also applies to credit-normal accounts and historical books with monetary adjustments.
+
 Acquisitions and removals use positive quantities. Match the entity, account and requested dimensions first. A parent path includes its descendants. Exclude future acquisitions. FIFO uses acquisition date then insertion order for ties. LIFO reverses both. A sale cannot exceed matching holdings.
 
 An ordinary unit credit uses FIFO. Its amount must equal the carrying cost removed, and its dimensions must match each consumed lot exactly. Use `SELL` to record a gain or loss or to sell across multiple dimension sets. A sale posts one journal per distinct set of consumed dimensions, even when the filter selects a parent or omits some dimensions. Each journal records that group's proceeds, cost and gain or loss. The whole sale commits or rolls back together.

@@ -1053,6 +1053,20 @@ impl StatementExecutor {
             dim_map.insert(key.clone(), Arc::new(val));
         }
 
+        // Both destinations must accept money, even on a break-even sale
+        // that would otherwise omit the gain/loss leg.
+        for id in [&sell.proceeds_account, &sell.gain_loss_account] {
+            if self
+                .storage
+                .try_get_unit_rate_id(&context.entity_id, id)?
+                .is_some()
+            {
+                return Err(EvaluationError::InvalidArgument(format!(
+                    "SELL destination @{id} must not track units"
+                )));
+            }
+        }
+
         let sale = self.storage.deplete_with_allocations(
             &context.entity_id,
             &sell.account,
@@ -1076,10 +1090,9 @@ impl StatementExecutor {
                     amount: proceeds,
                     units: None,
                 },
-                LedgerEntryCommand::Credit {
+                LedgerEntryCommand::SaleCredit {
                     account_id: sell.account.clone(),
                     amount: cost_basis,
-                    units: None, // lots already depleted by sell
                 },
             ];
 

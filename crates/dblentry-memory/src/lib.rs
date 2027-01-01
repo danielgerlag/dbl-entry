@@ -665,11 +665,24 @@ impl StorageBackend for InMemoryStorage {
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
+        self.try_get_unit_rate_id(entity_id, account_id)
+            .unwrap_or_default()
+    }
+
+    fn try_get_unit_rate_id(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+    ) -> Result<Option<Arc<str>>, StorageError> {
         let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
-        entities
+        let entity = entities
             .get(entity_id)
-            .and_then(|e| e.unit_rate_links.get(account_id).cloned())
+            .ok_or_else(|| StorageError::EntityNotFound(entity_id.into()))?;
+        if !entity.ledger_accounts.contains_key(account_id) {
+            return Err(StorageError::AccountNotFound(account_id.into()));
+        }
+        Ok(entity.unit_rate_links.get(account_id).cloned())
     }
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {

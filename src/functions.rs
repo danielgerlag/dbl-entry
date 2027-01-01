@@ -540,9 +540,17 @@ impl ScalarFunction for UnrealizedGain {
         };
 
         let dim = extract_dimension_arg(&args, 2)?;
-        let units =
-            self.storage
-                .get_total_units_at(context.get_entity_id(), account_id, date, dim)?;
+        // Use the same dated, filtered lots for both sides of the valuation.
+        // Ledger signs depend on account type and older books may contain fees.
+        let lots = self
+            .storage
+            .get_lots_at(context.get_entity_id(), account_id, date, dim)?;
+        let mut units = dblentry_core::decimal::ExactSum::default();
+        let mut basis = dblentry_core::decimal::ExactSum::default();
+        for lot in lots {
+            units.push(lot.units);
+            basis.push(lot.total_cost);
+        }
         let rate_id = self
             .storage
             .try_get_unit_rate_id(context.get_entity_id(), account_id)?
@@ -555,12 +563,11 @@ impl ScalarFunction for UnrealizedGain {
         let rate = self
             .storage
             .get_rate(context.get_entity_id(), &rate_id, date)?;
-        let market_value = multiply_amount(units, rate)?;
-        let cost_basis =
-            self.storage
-                .get_balance(context.get_entity_id(), account_id, date, dim)?;
-
-        Ok(DataValue::Money(add_amount(market_value, -cost_basis)?))
+        let market_value = multiply_amount(units.finish()?, rate)?;
+        Ok(DataValue::Money(add_amount(
+            market_value,
+            -basis.finish()?,
+        )?))
     }
 }
 

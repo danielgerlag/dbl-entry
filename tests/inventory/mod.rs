@@ -385,15 +385,24 @@ backend_test!(
 backend_test!(
     failed_second_sale_group_restores_first_posting_and_lot_history,
     |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
-        run_batch(exec, ctx, &format!("{OPEN}{FUTURE}{EARLY}"));
-        // The first group breaks even. Only the second needs the missing account.
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{OPEN}{EARLY}
+            CREATE JOURNAL 2024-08-01, 0.01, 'later' FOR Desk='B'
+            DEBIT @fund 1 UNITS AT 0.01, CREDIT @cash;"
+            ),
+        );
+        // Destination checks now precede depletion. Force a failure inside
+        // the second posting instead. Only its 0.01 cost loses precision.
         let sale = lexer::parse(
-            "SELL 5 UNITS OF @fund AT 10 ON 2024-09-01
-            METHOD FIFO PROCEEDS @cash GAIN_LOSS @missing DESCRIPTION 'sale';",
+            "SELL 5 UNITS OF @fund AT 1000000000000000000000000000.0 ON 2024-09-01
+            METHOD FIFO PROCEEDS @cash GAIN_LOSS @gain DESCRIPTION 'sale';",
         )
         .unwrap();
         let error = exec.execute(ctx, &sale[0]).unwrap_err();
-        assert!(error.to_string().contains("missing"), "{error}");
+        assert!(error.to_string().contains("precision"), "{error}");
         position(exec, ctx, "2024-09-01", ["4", "10", "60", "20"]);
         let rows = run_batch(
             exec,
@@ -401,7 +410,7 @@ backend_test!(
             "GET balance(@cash,2024-09-01) AS cash,
             balance(@fund,2024-09-01) AS book, units(@fund,2024-09-01) AS qty;",
         );
-        for (key, expected) in [("cash", "-70"), ("book", "70"), ("qty", "5")] {
+        for (key, expected) in [("cash", "-40.01"), ("book", "40.01"), ("qty", "5")] {
             assert_money(&rows[0].variables[key], expected, key);
         }
         // An abandoned sale must not block a subsequent purchase before its date.
@@ -410,5 +419,90 @@ backend_test!(
             ctx,
             "CREATE JOURNAL 2024-06-01, 10, 'new' DEBIT @fund 1 UNITS AT 10, CREDIT @cash;",
         );
+    }
+);
+
+backend_test!(
+    duplicate_dimensions_reject_the_script,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, &format!("{OPEN}{EARLY}{FUTURE}"));
+        for second in ["'A/Sub'", "'B'"] {
+            let tags = format!("FOR Desk='A/Sub', Desk={second}");
+            for sql in [
+                format!("CREATE JOURNAL 2024-09-01, 10, 'tag' {tags} DEBIT @cash, CREDIT @gain;"),
+                format!("DISTRIBUTE 10 FROM 2024-09-01 TO 2024-09-30 PERIOD MONTHLY {tags} DESCRIPTION 'tag' DEBIT @cash, CREDIT @gain;"),
+                format!("SELL 1 UNITS OF @fund AT 50 ON 2024-09-01 {tags} METHOD FIFO PROCEEDS @cash GAIN_LOSS @gain DESCRIPTION 'sale';"),
+            ] {
+                assert!(lexer::parse(&sql).is_err(),"{sql}");
+            }
+        }
+        let rows = run_batch(
+            exec,
+            ctx,
+            "GET units(@fund,2024-09-01) AS qty, balance(@gain,2024-09-01) AS gain;",
+        );
+        assert_money(&rows[0].variables["qty"], "5", "no depletion");
+        assert_money(&rows[0].variables["gain"], "0", "no posting");
+    }
+);
+
+backend_test!(
+    unit_accounts_require_quantity,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(
+            exec,
+            ctx,
+            &format!("{OPEN}{EARLY} CREATE ACCOUNT @other ASSET UNITS 'Quote';"),
+        );
+        for invalid in [
+            "CREATE JOURNAL 2024-02-02, 40, 'out' DEBIT @cash, CREDIT @fund;".to_string(),
+            "CREATE JOURNAL 2024-02-02, 2, 'fee' DEBIT @fund, CREDIT @cash;".to_string(),
+            "DISTRIBUTE 10 FROM 2024-02-01 TO 2024-02-29 PERIOD MONTHLY DESCRIPTION 'bad' DEBIT @fund, CREDIT @gain;".to_string(),
+            SALE.replace("@cash","@fund"), SALE.replace("@gain","@fund"),
+            SALE.replace("@cash","@other"), SALE.replace("@gain","@other"),
+            SALE.replace("@gain","@fund").replace("AT 15","AT 10"),
+        ] {
+            let sql=format!("CREATE JOURNAL 2024-02-02, 1, 'prior' DEBIT @cash, CREDIT @gain; {invalid}");
+            exec.execute_script(ctx,&lexer::parse(&sql).unwrap()).expect_err(&invalid);
+            let rows=run_batch(exec,ctx,"GET units(@fund,2024-03-01) AS qty, balance(@fund,2024-03-01) AS book,
+                balance(@cash,2024-03-01) AS cash, balance(@gain,2024-03-01) AS gain;");
+            for (key,expected) in [("qty","4"),("book","40"),("cash","-40"),("gain","0")] {
+                assert_money(&rows[0].variables[key],expected,&invalid);
+            }
+        }
+        run_batch(exec, ctx, &format!("{SALE}{SALE}"));
+        let rows=run_batch(exec,ctx,"GET balance(@fund,2024-03-01) AS book, units(@fund,2024-03-01) AS qty, balance(@gain,2024-03-01) AS gain;");
+        for (key, expected) in [("book", "0"), ("qty", "0"), ("gain", "20")] {
+            assert_money(&rows[0].variables[key], expected, key);
+        }
+    }
+);
+
+backend_test!(
+    unrealized_uses_historical_lot_cost,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec,ctx,&format!("{OPEN}
+            CREATE ACCOUNT @loan LIABILITY UNITS 'Quote';
+            CREATE JOURNAL 2024-01-01, 20, 'one' FOR Desk='A/a' DEBIT @loan 2 UNITS AT 10, CREDIT @cash;
+            CREATE JOURNAL 2024-01-01, 12, 'two' FOR Desk='A/b' DEBIT @loan 1 UNITS AT 12, CREDIT @cash;
+            CREATE JOURNAL 2024-01-01, 30, 'other' FOR Desk='B' DEBIT @loan 1 UNITS AT 30, CREDIT @cash;
+            SELL 1 UNITS OF @loan AT 15 ON 2024-02-01 FOR Desk='A' METHOD FIFO PROCEEDS @cash GAIN_LOSS @gain DESCRIPTION 'partial';
+            SELL 2 UNITS OF @loan AT 15 ON 2024-03-01 FOR Desk='A' METHOD FIFO PROCEEDS @cash GAIN_LOSS @gain DESCRIPTION 'rest';"));
+        let rows = run_batch(
+            exec,
+            ctx,
+            "GET unrealized_gain(@loan,2024-01-01,Desk='A') AS start,
+            unrealized_gain(@loan,2024-02-01,Desk='A') AS partial,
+            unrealized_gain(@loan,2024-03-01,Desk='A') AS closed,
+            unrealized_gain(@loan,2024-03-01) AS remaining;",
+        );
+        for (key, expected) in [
+            ("start", "13"),
+            ("partial", "8"),
+            ("closed", "0"),
+            ("remaining", "-15"),
+        ] {
+            assert_money(&rows[0].variables[key], expected, key);
+        }
     }
 );
