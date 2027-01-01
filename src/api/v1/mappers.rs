@@ -102,6 +102,11 @@ fn map_lot_item(lot: &LotItem) -> LotItemDto {
         units: lot.units.to_string(),
         cost_per_unit: lot.cost_per_unit.to_string(),
         total_cost: lot.total_cost.to_string(),
+        dimension_values: lot
+            .dimensions
+            .iter()
+            .map(|(k, v)| (k.to_string(), map_data_value(v)))
+            .collect(),
         dimensions: lot
             .dimensions
             .iter()

@@ -108,6 +108,8 @@ pub struct LotItemDto {
     pub total_cost: String,
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub dimensions: std::collections::HashMap<String, String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dimension_values: std::collections::BTreeMap<String, DataValueDto>,
 }
 
 #[derive(Serialize)]

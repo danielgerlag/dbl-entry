@@ -1,4 +1,5 @@
 use dblentry_core::depletion::Holding;
+use dblentry_core::dimensions::{decode, encode};
 use dblentry_core::models::write::LotAction;
 mod inventory;
 mod receipts;
@@ -239,6 +240,24 @@ impl SqliteStorage {
             tx.execute_batch("ALTER TABLE lots ADD COLUMN remaining_cost TEXT")
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         }
+        // No type information survives in legacy rows. Keep their literal
+        // values (even numeric-looking strings) and default their type to text.
+        for table in [
+            "journal_dimensions",
+            "ledger_entry_dimensions",
+            "lot_dimensions",
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='dimension_type')",
+                [table], |row| row.get(0))
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            if !exists {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN dimension_type TEXT NOT NULL DEFAULT 'string'"
+                ))
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            }
+        }
         tx.commit()
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         Ok(())
@@ -289,25 +308,6 @@ fn str_to_account_type(s: &str) -> AccountType {
         "INCOME" => AccountType::Income,
         "EXPENSE" => AccountType::Expense,
         _ => AccountType::Asset,
-    }
-}
-
-fn data_value_to_str(dv: &DataValue) -> String {
-    match dv {
-        DataValue::Null => "null".to_string(),
-        DataValue::Bool(b) => b.to_string(),
-        DataValue::Int(i) => i.to_string(),
-        DataValue::Money(m) => m.to_string(),
-        DataValue::Percentage(p) => p.to_string(),
-        DataValue::String(s) => s.to_string(),
-        DataValue::Date(d) => date_to_str(*d),
-        DataValue::List(items) => format!("{:?}", items),
-        DataValue::Map(map) => format!("{:?}", map),
-        DataValue::AccountId(id) => id.to_string(),
-        DataValue::Dimension((name, value)) => format!("{}={}", name, data_value_to_str(value)),
-        DataValue::Statement(stmt) => format!("{:?}", stmt),
-        DataValue::TrialBalance(items) => format!("{:?}", items),
-        DataValue::Lots(lots) => format!("{:?}", lots),
     }
 }
 
@@ -456,9 +456,10 @@ impl StorageBackend for SqliteStorage {
 
         // Insert journal dimensions
         for (k, v) in &command.dimensions {
+            let (kind, dim_val) = encode(v)?;
             conn.execute(
-                "INSERT INTO journal_dimensions (journal_id, dimension_key, dimension_value) VALUES (?1, ?2, ?3)",
-                params![jid, k.as_ref(), data_value_to_str(v)],
+                "INSERT INTO journal_dimensions (journal_id, dimension_key, dimension_value, dimension_type) VALUES (?1, ?2, ?3, ?4)",
+                params![jid, k.as_ref(), dim_val, kind],
             ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         }
 
@@ -491,9 +492,10 @@ impl StorageBackend for SqliteStorage {
 
             // Copy dimensions to ledger entry
             for (k, v) in &command.dimensions {
+                let (kind, dim_val) = encode(v)?;
                 conn.execute(
-                    "INSERT INTO ledger_entry_dimensions (ledger_entry_id, dimension_key, dimension_value) VALUES (?1, ?2, ?3)",
-                    params![le_id, k.as_ref(), data_value_to_str(v)],
+                    "INSERT INTO ledger_entry_dimensions (ledger_entry_id, dimension_key, dimension_value, dimension_type) VALUES (?1, ?2, ?3, ?4)",
+                    params![le_id, k.as_ref(), dim_val, kind],
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             }
 
@@ -514,9 +516,10 @@ impl StorageBackend for SqliteStorage {
 
                     let lot_id = conn.last_insert_rowid();
                     for (k, v) in &command.dimensions {
+                        let (kind, dim_val) = encode(v)?;
                         conn.execute(
-                            "INSERT INTO lot_dimensions (lot_id, dimension_key, dimension_value) VALUES (?1, ?2, ?3)",
-                            params![lot_id, k.as_ref(), data_value_to_str(v)],
+                            "INSERT INTO lot_dimensions (lot_id, dimension_key, dimension_value, dimension_type) VALUES (?1, ?2, ?3, ?4)",
+                            params![lot_id, k.as_ref(), dim_val, kind],
                         ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                     }
                 }
@@ -607,13 +610,13 @@ impl StorageBackend for SqliteStorage {
 
         let total: Decimal = match dimension {
             Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
+                let (kind, dim_val_str) = encode(dim_val)?;
                 let mut stmt = conn.prepare(
                     "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3
-                       AND led.dimension_key = ?4 AND (led.dimension_value = ?5 OR instr(led.dimension_value, ?5 || '/') = 1)"
+                       AND led.dimension_key = ?4 AND led.dimension_type = ?6 AND (led.dimension_value = ?5 OR led.dimension_type='string' AND instr(led.dimension_value, ?5 || '/') = 1)"
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 let val: String = stmt
                     .query_row(
@@ -622,7 +625,8 @@ impl StorageBackend for SqliteStorage {
                             account_id,
                             date_str,
                             dim_key.as_ref(),
-                            dim_val_str
+                            dim_val_str,
+                            kind
                         ],
                         |row| row.get(0),
                     )
@@ -692,14 +696,14 @@ impl StorageBackend for SqliteStorage {
         // Calculate opening balance
         let mut opening_balance = match dimension {
             Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
+                let (kind, dim_val_str) = encode(dim_val)?;
                 let val: String = conn.query_row(
                     "SELECT decimal_sum(le.amount)
                      FROM ledger_entries le
                      JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                      WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date <= ?3
-                       AND led.dimension_key = ?4 AND (led.dimension_value = ?5 OR instr(led.dimension_value, ?5 || '/') = 1)",
-                    params![entity_id, account_id, date_to_str(balance_date), dim_key.as_ref(), dim_val_str],
+                       AND led.dimension_key = ?4 AND led.dimension_type = ?6 AND (led.dimension_value = ?5 OR led.dimension_type='string' AND instr(led.dimension_value, ?5 || '/') = 1)",
+                    params![entity_id, account_id, date_to_str(balance_date), dim_key.as_ref(), dim_val_str, kind],
                     |row| row.get(0),
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 decimal_value(&val)?
@@ -726,7 +730,7 @@ impl StorageBackend for SqliteStorage {
                  JOIN journals j ON j.id = le.journal_id
                  JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                  WHERE le.entity_id = ?1 AND le.account_id = ?2 AND le.date {} ?3 AND le.date {} ?4
-                   AND led.dimension_key = ?5 AND (led.dimension_value = ?6 OR instr(led.dimension_value, ?6 || '/') = 1)
+                   AND led.dimension_key = ?5 AND led.dimension_type = ?7 AND (led.dimension_value = ?6 OR led.dimension_type='string' AND instr(led.dimension_value, ?6 || '/') = 1)
                  ORDER BY le.date, le.id",
                 from_op, to_op
             ),
@@ -751,7 +755,7 @@ impl StorageBackend for SqliteStorage {
 
         let rows: Vec<(String, String, String, String)> = match dimension {
             Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
+                let (kind, dim_val_str) = encode(dim_val)?;
                 stmt.query_map(
                     params![
                         entity_id,
@@ -759,7 +763,8 @@ impl StorageBackend for SqliteStorage {
                         from_str,
                         to_str,
                         dim_key.as_ref(),
-                        dim_val_str
+                        dim_val_str,
+                        kind
                     ],
                     row_mapper,
                 )
@@ -804,12 +809,12 @@ impl StorageBackend for SqliteStorage {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT led.dimension_value, max(le.date, ?4), decimal_sum(le.amount)
+                "SELECT led.dimension_value, max(le.date, ?4), decimal_sum(le.amount), led.dimension_type
              FROM ledger_entries le
              JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
              WHERE le.entity_id = ?1 AND le.account_id = ?2 AND led.dimension_key = ?3
                AND le.date <= ?5
-             GROUP BY 1, 2",
+             GROUP BY 1, 2, 4",
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let rows = stmt
@@ -826,15 +831,16 @@ impl StorageBackend for SqliteStorage {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let mut movements = AccrualMovements::new();
         for row in rows {
-            let (value, day, amount) =
+            let (value, day, amount, kind) =
                 row.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            let key = Arc::new(DataValue::String(Arc::from(value)));
+            let key = decode(&kind, &value)?;
             movements
                 .entry(str_to_date(&day))
                 .or_default()
@@ -856,7 +862,7 @@ impl StorageBackend for SqliteStorage {
 
         let mut stmt = conn
             .prepare(
-                "SELECT DISTINCT led.dimension_value
+                "SELECT DISTINCT led.dimension_value,led.dimension_type
              FROM ledger_entries le
              JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
              WHERE le.entity_id = ?1 AND le.account_id = ?2 AND led.dimension_key = ?3
@@ -873,14 +879,14 @@ impl StorageBackend for SqliteStorage {
                     date_to_str(from),
                     date_to_str(to)
                 ],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         let mut result = HashSet::new();
         for row in rows {
-            let val = row.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            result.insert(Arc::new(DataValue::String(Arc::from(val.as_str()))));
+            let (val, kind) = row.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            result.insert(decode(&kind, &val)?);
         }
         Ok(result)
     }

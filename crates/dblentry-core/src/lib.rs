@@ -5,6 +5,7 @@
 
 pub mod decimal;
 pub mod depletion;
+pub mod dimensions;
 pub mod models;
 pub mod receipts;
 pub mod storage;

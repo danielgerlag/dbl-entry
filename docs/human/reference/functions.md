@@ -278,3 +278,9 @@ GET lots(@stock_aapl, 2024-06-30, Region='Americas') AS americas_lots;
 | `dimension` | `key=value` | No | Filter by dimension |
 
 **Returns:** Table with columns: `Date`, `Units`, `Cost Per Unit`, `Total Cost`.
+
+## Dimension types and upgrades
+
+Dimension values are scalar. Integers, decimals, strings, booleans, dates, account IDs, percentages and null each have a distinct type. For example, `Client=1`, `Client=1.0` and `Client='1'` select different groups, while `Client=1.0` and `Client=1.00` select the same group. Only strings support slash-separated hierarchies.
+
+SQLite and PostgreSQL add a type column to each dimension table at startup. Existing SQL values remain literal text because earlier versions discarded type information. Query those rows with quoted values. Previously merged groups cannot be automatically separated. Upgrade all writers before using non-text dimensions. The V1 lots response keeps the display strings in `dimensions` and returns typed entries in `dimension_values`.

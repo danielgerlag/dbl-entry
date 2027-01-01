@@ -186,6 +186,9 @@ impl StorageBackend for InMemoryStorage {
         entity_id: &str,
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
+        for value in command.dimensions.values() {
+            dblentry_core::dimensions::encode(value)?;
+        }
         let _session = self.session.lock();
         command.validate_balance()?;
         let jid = Uuid::new_v4().as_u128();
@@ -311,6 +314,9 @@ impl StorageBackend for InMemoryStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        if let Some((_, value)) = dimension {
+            dblentry_core::dimensions::encode(value)?;
+        }
         let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
@@ -331,6 +337,9 @@ impl StorageBackend for InMemoryStorage {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
+        if let Some((_, value)) = dimension {
+            dblentry_core::dimensions::encode(value)?;
+        }
         let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
@@ -497,6 +506,9 @@ impl StorageBackend for InMemoryStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Vec<LotItem>, StorageError> {
+        if let Some((_, value)) = dimension {
+            dblentry_core::dimensions::encode(value)?;
+        }
         let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
@@ -530,6 +542,9 @@ impl StorageBackend for InMemoryStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        if let Some((_, value)) = dimension {
+            dblentry_core::dimensions::encode(value)?;
+        }
         let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
@@ -567,6 +582,9 @@ impl StorageBackend for InMemoryStorage {
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) -> Result<Decimal, StorageError> {
+        for value in dimensions.values() {
+            dblentry_core::dimensions::encode(value)?;
+        }
         let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let entity = entities
@@ -612,6 +630,9 @@ impl StorageBackend for InMemoryStorage {
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
         let ratio = SplitRatio::new(new_units, old_units)?;
+        if let Some((_, value)) = dimension {
+            dblentry_core::dimensions::encode(value)?;
+        }
         let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let entity = entities

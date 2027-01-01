@@ -42,6 +42,7 @@ macro_rules! backend_test {
 }
 
 mod atomic;
+mod dimensions;
 mod grpc_retries;
 mod inventory;
 mod lot_costs;
