@@ -52,6 +52,7 @@ jobs:
           DBLENTRY_TEST_POSTGRES_URL: host=localhost user=dblentry password=dblentry dbname=dblentry
         run: |
           pg_isready -h localhost -U dblentry
+          cargo test --locked -p dblentry-postgres -- --ignored --test-threads=1
           cargo test --locked --test integration_tests -- --ignored --test-threads=1
 
       - name: Build release

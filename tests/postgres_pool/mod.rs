@@ -184,3 +184,119 @@ fn abandoned_postgres_transaction_is_not_recycled() {
         result.recv_timeout(TIMEOUT).unwrap();
     });
 }
+
+use dblentry_core::CostMethod;
+use rust_decimal::Decimal;
+
+fn seed_lots(first: &str) -> (PostgresStorage, postgres::Client, String) {
+    let url = pg_connection_string();
+    let db = PostgresStorage::new(&url).unwrap();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let entity = uuid::Uuid::new_v4().to_string();
+    // Deliberately insert in reverse date order.
+    client
+        .execute(
+            "INSERT INTO lots (entity_id,account_id,date,units_remaining,cost_per_unit,journal_id)
+        VALUES ($1,'fund','2024-01-02','1','3','later'),($1,'fund','2024-01-01',$2,'2','earlier')",
+            &[&entity, &first],
+        )
+        .unwrap();
+    (db, client, entity)
+}
+
+#[test]
+#[ignore]
+fn postgres_small_sale_from_wide_holding() {
+    if !postgres_available() {
+        return;
+    }
+    for (method, cost) in [(CostMethod::Fifo, 2), (CostMethod::Lifo, 3)] {
+        let (db, _, entity) = seed_lots(&Decimal::MAX.to_string());
+        let basis = db
+            .deplete_lots(&entity, "fund", Decimal::ONE, &method, &Default::default())
+            .unwrap();
+        assert_eq!(basis, Decimal::from(cost));
+    }
+}
+
+#[test]
+#[ignore]
+fn postgres_lifo_locks_oldest_first_but_sells_newest() {
+    if !postgres_available() {
+        return;
+    }
+    let (db, mut client, entity) = seed_lots("1");
+    let mut lock = client.transaction().unwrap();
+    lock.query_one(
+        "SELECT id FROM lots WHERE entity_id=$1 AND journal_id='earlier' FOR UPDATE",
+        &[&entity],
+    )
+    .unwrap();
+    thread::scope(|scope| {
+        let sale = scope.spawn(|| {
+            db.deplete_lots(
+                &entity,
+                "fund",
+                Decimal::ONE,
+                &CostMethod::Lifo,
+                &Default::default(),
+            )
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let waiting: bool = lock
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            if Instant::now() >= deadline {
+                lock.rollback().unwrap();
+                panic!("sale did not wait for the oldest lot");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The newer lot must still be free. Reverse locking would deadlock here.
+        let free = lock.query_one(
+            "SELECT id FROM lots WHERE entity_id=$1 AND journal_id='later' FOR UPDATE NOWAIT",
+            &[&entity],
+        );
+        lock.rollback().unwrap();
+        free.unwrap();
+        assert_eq!(sale.join().unwrap().unwrap(), Decimal::from(3));
+    });
+}
+
+#[test]
+#[ignore]
+fn overflowing_average_cost_releases_the_session_without_depleting() {
+    if !postgres_available() {
+        return;
+    }
+    let (db, _, entity) = seed_lots(&Decimal::MAX.to_string());
+    let error = db
+        .deplete_lots(
+            &entity,
+            "fund",
+            Decimal::ONE,
+            &CostMethod::Average,
+            &Default::default(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("precision"));
+    let basis = db
+        .deplete_lots(
+            &entity,
+            "fund",
+            Decimal::ONE,
+            &CostMethod::Fifo,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(basis, Decimal::from(2));
+}
