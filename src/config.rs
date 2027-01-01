@@ -252,7 +252,15 @@ impl Config {
                     path.display()
                 )
             })?,
-            Err(error) if cli.config.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling link also reads as NotFound. Require the directory
+            // entry itself to be missing before selecting volatile defaults.
+            Err(error)
+                if cli.config.is_none()
+                    && error.kind() == std::io::ErrorKind::NotFound
+                    && path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 Config::default()
             }
             Err(error) => {

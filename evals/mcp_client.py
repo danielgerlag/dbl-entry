@@ -6,7 +6,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 _exe = "dblentry.exe" if (ROOT / "target" / "debug" / "dblentry.exe").exists() else "dblentry"
-NO_CONFIG = Path(tempfile.gettempdir()) / "dblentry-evals-no-such-config.toml"
 DEFAULT_EXE = ROOT / "target" / "debug" / _exe
 
 
@@ -14,16 +13,22 @@ class McpClient:
     """Spawns `dblentry --mcp` (fresh in-memory ledger per instance)."""
 
     def __init__(self, exe=DEFAULT_EXE):
-        self._p = subprocess.Popen(
-            # Point --config at a file that does not exist so a local dblentry.toml
-            # can never switch the episode to a persistent backend.
-            [str(exe), "--mcp", "--config", str(NO_CONFIG)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-        )
-        self._n = 0
-        self._rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
-                                 "clientInfo": {"name": "dblentry-evals", "version": "1"}})
-        self._rpc("notifications/initialized", notify=True)
+        # Keep the explicit in-memory config alive through the handshake.
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "dblentry.toml"
+            config.write_text('[storage]\nbackend = "memory"\n', encoding="utf-8")
+            self._p = subprocess.Popen(
+                [str(exe), "--mcp", "--config", str(config)], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+            )
+            self._n = 0
+            try:
+                self._rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                         "clientInfo": {"name": "dblentry-evals", "version": "1"}})
+                self._rpc("notifications/initialized", notify=True)
+            except Exception:
+                self.close()
+                raise
 
     def _rpc(self, method, params=None, notify=False):
         msg = {"jsonrpc": "2.0", "method": method}

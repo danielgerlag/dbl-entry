@@ -95,3 +95,11 @@ fn postgres_selection_and_pool_size_survive_config_loading() {
     assert_eq!(config.storage.backend, Backend::Postgres);
     assert_eq!(config.storage.postgres_pool_size, 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn missing_symlink_target_is_not_an_absent_default() {
+    let dir = Directory::new();
+    std::os::unix::fs::symlink("missing.toml", dir.0.join("dblentry.toml")).unwrap();
+    dir.reject(&[]);
+}
