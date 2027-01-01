@@ -156,14 +156,31 @@ fn abandoned_postgres_transaction_is_not_recycled() {
     let db = PostgresStorage::with_pool_size(&pg_connection_string(), 1).unwrap();
     let entity = uuid::Uuid::new_v4().to_string();
     thread::scope(|scope| {
-        scope.spawn(|| {
+        let (ready, acquired) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let db = &db;
+        let entity = &entity;
+        scope.spawn(move || {
             db.begin_transaction().unwrap();
-            db.create_entity(&entity).unwrap();
-            assert!(db.entity_exists(&entity));
+            db.create_entity(entity).unwrap();
+            assert!(db.entity_exists(entity));
+            ready.send(()).unwrap();
+            wait.recv_timeout(TIMEOUT).unwrap();
             // A low-level worker exits without resolving its transaction.
         });
+        acquired.recv_timeout(TIMEOUT).unwrap();
+        let (done, result) = mpsc::channel();
+        scope.spawn(move || {
+            let next = db.begin_transaction().unwrap();
+            assert!(!db.entity_exists(entity));
+            db.commit_transaction(next).unwrap();
+            done.send(()).unwrap();
+        });
+        assert_eq!(
+            result.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release.send(()).unwrap();
+        result.recv_timeout(TIMEOUT).unwrap();
     });
-    let next = db.begin_transaction().unwrap();
-    assert!(!db.entity_exists(&entity));
-    db.commit_transaction(next).unwrap();
 }

@@ -73,7 +73,9 @@ impl Connections {
         }
         let pool = Pool::builder()
             .max_size(size)
-            .min_idle(Some(0))
+            // A discarded session must wake waiters even in a one-slot pool.
+            // r2d2 only replaces broken connections up to this idle floor.
+            .min_idle(Some(1))
             .connection_timeout(Duration::from_secs(10))
             .build(Manager(url.to_owned()))
             .map_err(database_error)?;
