@@ -29,7 +29,7 @@ use dblentry::{
     },
     lexer,
     statement_executor::{ExecutionContext, StatementExecutor},
-    storage::StorageBackend,
+    storage::{StorageBackend, DEFAULT_ENTITY},
 };
 use dblentry_memory::InMemoryStorage;
 use dblentry_postgres::PostgresStorage;
@@ -271,7 +271,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Public routes (no auth)
     let public = Router::new()
         .route("/health", get(health_handler))
-        .route("/ready", get(health_handler))
+        .route("/ready", get(readiness_handler))
+        .with_state(Readiness {
+            storage: storage.clone(),
+            gate: Arc::default(),
+        })
         .route(
             "/metrics",
             get({
@@ -325,6 +329,35 @@ async fn health_handler() -> Json<HealthResponse> {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
     })
+}
+
+#[derive(Clone)]
+struct Readiness {
+    storage: Arc<dyn StorageBackend>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+async fn readiness_handler(State(probe): State<Readiness>) -> impl IntoResponse {
+    let check = async move {
+        // Timing out a blocking task cannot cancel its database call. Keep
+        // the guard in that task so an outage can occupy at most one worker.
+        let guard = probe.gate.lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            probe.storage.try_entity_exists(DEFAULT_ENTITY)
+        })
+        .await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), check).await {
+        Ok(Ok(Ok(true))) => (StatusCode::OK, health_handler().await),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse {
+                status: "unavailable",
+                version: env!("CARGO_PKG_VERSION"),
+            }),
+        ),
+    }
 }
 
 async fn fql_handler(
