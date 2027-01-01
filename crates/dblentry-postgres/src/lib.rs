@@ -825,6 +825,7 @@ impl StorageBackend for PostgresStorage {
         from: Date,
         to: Date,
     ) -> Result<AccrualMovements, StorageError> {
+        self.try_get_unit_rate_id(entity_id, account_id)?;
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let rows = client.query(
@@ -968,6 +969,11 @@ impl StorageBackend for PostgresStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Vec<LotItem>, StorageError> {
+        if self.try_get_unit_rate_id(entity_id, account_id)?.is_none() {
+            return Err(StorageError::Other(format!(
+                "Account @{account_id} is not a unit account"
+            )));
+        }
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
 
@@ -990,6 +996,11 @@ impl StorageBackend for PostgresStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        if self.try_get_unit_rate_id(entity_id, account_id)?.is_none() {
+            return Err(StorageError::Other(format!(
+                "Account @{account_id} is not a unit account"
+            )));
+        }
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
 
@@ -1118,7 +1129,8 @@ impl StorageBackend for PostgresStorage {
         );
         Ok(result
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?
-            .and_then(|row| row.get::<_, Option<String>>(0))
+            .ok_or_else(|| StorageError::AccountNotFound(account_id.into()))?
+            .get::<_, Option<String>>(0)
             .map(Arc::from))
     }
 

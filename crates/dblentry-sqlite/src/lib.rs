@@ -800,6 +800,7 @@ impl StorageBackend for SqliteStorage {
         to: Date,
     ) -> Result<AccrualMovements, StorageError> {
         let _session = self.session.lock();
+        self.try_get_unit_rate_id(entity_id, account_id)?;
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
@@ -977,6 +978,11 @@ impl StorageBackend for SqliteStorage {
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Vec<LotItem>, StorageError> {
         let _session = self.session.lock();
+        if self.try_get_unit_rate_id(entity_id, account_id)?.is_none() {
+            return Err(StorageError::Other(format!(
+                "Account @{account_id} is not a unit account"
+            )));
+        }
         let conn = self.conn.lock().unwrap();
 
         inventory::read_lots(&conn, entity_id, account_id, date, dimension)
@@ -999,6 +1005,11 @@ impl StorageBackend for SqliteStorage {
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
         let _session = self.session.lock();
+        if self.try_get_unit_rate_id(entity_id, account_id)?.is_none() {
+            return Err(StorageError::Other(format!(
+                "Account @{account_id} is not a unit account"
+            )));
+        }
         let conn = self.conn.lock().unwrap();
 
         inventory::read_units(&conn, entity_id, account_id, date, dimension)
@@ -1110,7 +1121,9 @@ impl StorageBackend for SqliteStorage {
         );
         match result {
             Ok(id) => Ok(id.map(Arc::from)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Err(StorageError::AccountNotFound(account_id.into()))
+            }
             Err(e) => Err(StorageError::DatabaseError(e.to_string())),
         }
     }
@@ -1186,6 +1199,17 @@ mod tests {
         let db = path.to_str().unwrap();
         {
             let store = SqliteStorage::new(db).unwrap();
+            // The legacy lot belongs to an existing unit account.
+            store
+                .create_account(
+                    "default",
+                    &AccountExpression {
+                        id: "fund".into(),
+                        account_type: AccountType::Asset,
+                        unit_rate_id: Some("Price".into()),
+                    },
+                )
+                .unwrap();
             assert_eq!(
                 store.get_lots("default", "fund", None).unwrap()[0].total_cost,
                 Decimal::from(30)

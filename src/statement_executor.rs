@@ -853,6 +853,7 @@ impl StatementExecutor {
                 )?,
                 dimensions,
             };
+            journal.validate_generated_amount()?;
             self.storage.create_journal(&context.entity_id, &journal)?;
             result.journals_created += 1;
         }
@@ -957,6 +958,7 @@ impl StatementExecutor {
                 )?,
                 dimensions: dimensions.clone(),
             };
+            journal.validate_generated_amount()?;
             self.storage.create_journal(&context.entity_id, &journal)?;
             result.journals_created += 1;
         }

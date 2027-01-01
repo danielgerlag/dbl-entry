@@ -44,3 +44,7 @@ Average cost uses the total remaining carrying amount divided by total remaining
 Same-day changes apply in posting order. Historical reads include all posted changes for that date. A backdated change that would rewrite a later matching lot mutation is rejected. Databases upgraded after lot history was introduced cannot recover earlier states already discarded.
 
 The shared examples in `tests/periods`, `tests/lot_costs` and `tests/inventory` run against each storage backend.
+
+## Generated journal totals
+
+For each `ACCRUE` and `DISTRIBUTE` posting, both debit and credit totals must equal the calculated interest or installment. Explicit splits are valid when they add up to that amount. A mismatch rejects the whole script. Ordinary compound journals continue to require equal debits and credits.
