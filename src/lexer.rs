@@ -155,16 +155,21 @@ peg::parser! {
             / "<" { BinaryExpression::lt }
             / ">" { BinaryExpression::gt }
 
+        rule operand_suffix()
+            = comparison() / kw_in() __* "[" / kw_is() __+ (kw_not() __+)? kw_null() !alpha_num()
+            / "+" / "-" / "*" / "/" / "^" / "%"
+
         // A keyword-named remainder operand can also end the right side of
         // a comparison (0 < 17% or AS ok). Require another operand after
         // the connective. A bare negative number is subtraction, while a
         // negative comparison can start the next Boolean condition.
         rule logical_operand()
             = !(kw_as() __+ ident() __* ("," / ";" / ![_]))
-              !((kw_end() / kw_then() / kw_else() / kw_when()) !alpha_num() !(__* comparison()))
+              !((kw_end() / kw_then() / kw_else() / kw_when()) !alpha_num()
+                !("." / __* ("(" / operand_suffix() / kw_and() / kw_or())))
               !(kw_in() __* "[" / kw_is() __+ (kw_not() __+)? kw_null() !alpha_num())
               (alpha() / num() / "'" / "@" / "$" / "(" / "["
-               / "-" num()+ ("." num()+)? "%"? __* (comparison() / kw_in() / kw_is() / "+" / "-" / "*" / "/" / "^" / "%"))
+               / "-" num()+ ("." num()+)? "%"? __* operand_suffix())
 
         // Adjacent identifiers are operands (17%end). Whitespace alone
         // does not end an expression: recognize the following clause too.

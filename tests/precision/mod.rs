@@ -640,7 +640,11 @@ backend_test!(
 backend_test!(
     percentage_boolean_boundaries,
     |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
-        for id in ["order", "or", "and", "as"] {
+        ctx.variables.insert(
+            "end".into(),
+            DataValue::Map([("enabled".into(), DataValue::Bool(true))].into()),
+        );
+        for id in ["order", "or", "and", "as", "then"] {
             ctx.variables.insert(id.into(), DataValue::Int(5));
         }
         let rows = run_batch(
@@ -654,6 +658,10 @@ backend_test!(
                  17% or > 0 AS positive, 17% and * 2 AS doubled,
                  17% or AS named, 17%and AS compact,
                  30% > 10% AND as > 0 AS keyword,
+                 30% > 10% AND end.enabled AS property,
+                 30% > 10% AND then IS NULL AS missing,
+                 30% > 10% AND then IN [5] AS found,
+                 30% > 10% AND then + 1 = 6 AS arithmetic,
                  17% or IN [2] AS member,
                  17% or -2 AS diff, 17% and -2 AS other,
                  0 < 17% or AS compared, 0 = 17% and -2 AS subtracted,
@@ -669,6 +677,10 @@ backend_test!(
             ("either", true),
             ("neither", false),
             ("none", false),
+            ("property", true),
+            ("missing", false),
+            ("found", true),
+            ("arithmetic", true),
         ] {
             assert_eq!(vars[name], DataValue::Bool(want), "{name}");
         }
