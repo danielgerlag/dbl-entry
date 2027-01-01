@@ -1,4 +1,5 @@
 use dblentry_core::depletion::Holding;
+use dblentry_core::models::write::LotAction;
 mod inventory;
 mod receipts;
 use dblentry_core::decimal::SplitRatio;
@@ -20,8 +21,7 @@ use uuid::Uuid;
 use dblentry_core::storage::AccrualMovements;
 use dblentry_core::{
     AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
-    LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError,
-    TransactionId,
+    LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError, TransactionId,
 };
 
 // SQLite's SUM coerces decimal text to binary floating point. Keep the
@@ -450,21 +450,13 @@ impl StorageBackend for SqliteStorage {
 
         // Look up account types for sign adjustment
         for entry in &command.ledger_entries {
-            let (account_id, raw_amount) = match entry {
-                LedgerEntryCommand::Debit {
-                    account_id, amount, ..
-                } => (account_id, *amount),
-                LedgerEntryCommand::Credit {
-                    account_id, amount, ..
-                } => (account_id, -*amount),
-            };
-
+            let account_id = entry.account_id();
             // Get account type for sign convention
-            let acct_type_str: String = conn
+            let (acct_type_str,unit_rate_id): (String, Option<String>) = conn
                 .query_row(
-                    "SELECT account_type FROM accounts WHERE entity_id = ?1 AND id = ?2",
+                    "SELECT account_type, unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
                     params![entity_id, account_id.as_ref()],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?,row.get(1)?)),
                 )
                 .map_err(|e| match e {
                     rusqlite::Error::QueryReturnedNoRows => {
@@ -474,10 +466,7 @@ impl StorageBackend for SqliteStorage {
                 })?;
 
             let acct_type = str_to_account_type(&acct_type_str);
-            let signed_amount = match acct_type {
-                AccountType::Asset | AccountType::Expense => raw_amount,
-                AccountType::Liability | AccountType::Equity | AccountType::Income => -raw_amount,
-            };
+            let signed_amount = entry.signed_amount(&acct_type);
 
             conn.execute(
                 "INSERT INTO ledger_entries (journal_id, account_id, date, amount, entity_id) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -494,29 +483,16 @@ impl StorageBackend for SqliteStorage {
                 ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             }
 
-            // Handle lot creation for debits with units
-            if let LedgerEntryCommand::Debit {
-                account_id,
-                amount,
-                units: Some(unit_count),
-            } = entry
-            {
-                let unit_rate_id: Option<String> = conn
-                    .query_row(
-                        "SELECT unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
-                        params![entity_id, account_id.as_ref()],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-
-                if unit_rate_id.is_some() {
-                    let cost_per_unit = if !unit_count.is_zero() {
-                        amount
-                            .checked_div(*unit_count)
-                            .ok_or_else(|| StorageError::Other("invalid unit cost".into()))?
-                    } else {
-                        Decimal::ZERO
-                    };
+            if unit_rate_id.is_none() {
+                continue;
+            }
+            match entry.lot_action()? {
+                None => {}
+                Some(LotAction::Purchase {
+                    units: unit_count,
+                    cost: amount,
+                    price: cost_per_unit,
+                }) => {
                     conn.execute(
                         "INSERT INTO lots (account_id, date, units_remaining, cost_per_unit, journal_id, entity_id, remaining_cost) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         params![account_id.as_ref(), date_str, unit_count.to_string(), cost_per_unit.to_string(), jid, entity_id, amount.to_string()],
@@ -530,31 +506,14 @@ impl StorageBackend for SqliteStorage {
                         ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                     }
                 }
-            }
-
-            // Handle lot depletion for credits with units (FIFO)
-            if let LedgerEntryCommand::Credit {
-                account_id,
-                units: Some(unit_count),
-                ..
-            } = entry
-            {
-                let unit_rate_id: Option<String> = conn
-                    .query_row(
-                        "SELECT unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
-                        params![entity_id, account_id.as_ref()],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-
-                if unit_rate_id.is_some() {
+                Some(LotAction::Deplete { units, method }) => {
                     inventory::deplete_selected(
                         &conn,
                         entity_id,
                         account_id,
                         Some(command.date),
-                        *unit_count,
-                        &CostMethod::Fifo,
+                        units,
+                        &method,
                         &command.dimensions,
                     )?;
                 }
@@ -563,6 +522,48 @@ impl StorageBackend for SqliteStorage {
 
         conn.commit()
             .map_err(|e| StorageError::DatabaseError(e.to_string()))
+    }
+
+    fn report_balances(
+        &self,
+        entity_id: &str,
+        from: Option<Date>,
+        to: Date,
+    ) -> Result<Vec<dblentry_core::TrialBalanceItem>, StorageError> {
+        if from.is_some_and(|start| start > to) {
+            return Err(StorageError::Other("report end precedes start".into()));
+        }
+        let _session = self.session.lock();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id, a.account_type, decimal_sum(COALESCE(e.amount,'0'))
+             FROM accounts a LEFT JOIN ledger_entries e
+               ON e.entity_id = a.entity_id AND e.account_id = a.id
+              AND e.date <= ?2 AND (?3 IS NULL OR e.date >= ?3)
+             WHERE a.entity_id = ?1 AND (?3 IS NULL OR a.account_type IN ('INCOME','EXPENSE'))
+             GROUP BY a.id, a.account_type ORDER BY a.id",
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![entity_id, date_to_str(to), from.map(date_to_str)])
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let mut items = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+        {
+            let read = |i| {
+                row.get::<_, String>(i)
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))
+            };
+            items.push(dblentry_core::TrialBalanceItem {
+                account_id: read(0)?.into(),
+                account_type: str_to_account_type(&read(1)?),
+                balance: decimal_value(&read(2)?)?,
+            });
+        }
+        Ok(items)
     }
 
     fn get_balance(
@@ -1108,6 +1109,7 @@ impl StorageBackend for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dblentry_core::LedgerEntryCommand;
     use std::collections::BTreeMap;
 
     #[test]

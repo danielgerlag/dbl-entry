@@ -16,6 +16,8 @@ Most financial applications implement accounting logic in application code scatt
 
 ## Features
 
+See [Financial calculation conventions](docs/human/reference/calculations.md) for rounding, periods, accruals and inventory.
+
 - **FQL (Finance Query Language)** — Domain-specific language for financial operations
 - **AI-agent friendly** — Small, deterministic grammar that fits in a system prompt; ideal for LLM tool-use
 - **Layer 2 architecture** — Pluggable storage backends; bring your own SQLite or PostgreSQL

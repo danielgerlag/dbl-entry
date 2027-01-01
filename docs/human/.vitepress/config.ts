@@ -23,6 +23,7 @@ export default defineConfig({
         text: 'FQL Reference',
         items: [
           { text: 'Statements', link: '/reference/statements' },
+          { text: 'Financial calculations', link: '/reference/calculations' },
           { text: 'Functions', link: '/reference/functions' },
           { text: 'Expressions & Operators', link: '/reference/expressions' },
           { text: 'Grammar', link: '/reference/grammar' },

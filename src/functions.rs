@@ -136,22 +136,9 @@ impl ScalarFunction for TrialBalance {
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
-        let accounts = self.storage.try_list_accounts(context.get_entity_id())?;
-        let mut result = Vec::new();
-        for (account_id, account_type) in accounts {
-            let balance = self.storage.get_balance(
-                context.get_entity_id(),
-                &account_id,
-                *effective_date,
-                None,
-            )?;
-            result.push(TrialBalanceItem {
-                account_id,
-                account_type,
-                balance,
-            });
-        }
-
+        let result =
+            self.storage
+                .report_balances(context.get_entity_id(), None, *effective_date)?;
         Ok(DataValue::TrialBalance(result))
     }
 }
@@ -189,42 +176,17 @@ impl ScalarFunction for IncomeStatement {
                 "income statement end precedes start".into(),
             ));
         }
-        let accounts = self.storage.try_list_accounts(context.get_entity_id())?;
+        let mut items = self
+            .storage
+            .report_balances(context.get_entity_id(), Some(from), to)?;
+        items.retain(|item| !item.balance.is_zero());
         let mut net = dblentry_core::decimal::ExactSum::default();
-        let mut items = Vec::new();
-
-        for (account_id, account_type) in &accounts {
-            match account_type {
-                AccountType::Income | AccountType::Expense => {
-                    // Balances include postings on the requested date.
-                    let opening = match from.previous_day() {
-                        Some(day) => self.storage.get_balance(
-                            context.get_entity_id(),
-                            account_id,
-                            day,
-                            None,
-                        )?,
-                        None => Decimal::ZERO,
-                    };
-                    let bal_to =
-                        self.storage
-                            .get_balance(context.get_entity_id(), account_id, to, None)?;
-                    let change = add_amount(bal_to, -opening)?;
-                    if change != Decimal::ZERO {
-                        items.push(TrialBalanceItem {
-                            account_id: account_id.clone(),
-                            account_type: account_type.clone(),
-                            balance: change,
-                        });
-                        match account_type {
-                            AccountType::Income => net.push(change),
-                            AccountType::Expense => net.push(-change),
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
+        for item in &items {
+            net.push(if item.account_type == AccountType::Income {
+                item.balance
+            } else {
+                -item.balance
+            });
         }
 
         // Net income = income - expenses

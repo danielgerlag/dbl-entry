@@ -1,6 +1,7 @@
 use dblentry_core::decimal::SplitRatio;
 use dblentry_core::decimal::{add_amount, ExactSum};
 use dblentry_core::depletion::Holding;
+use dblentry_core::models::write::LotAction;
 use dblentry_core::transactions::SessionLock;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -19,7 +20,7 @@ use dblentry_core::storage::AccrualMovements;
 use dblentry_core::storage::{StorageBackend, StorageError, TransactionId};
 use dblentry_core::{
     AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
-    JournalEntry, LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn,
+    JournalEntry, LotItem, SetRateCommand, StatementTxn,
 };
 
 const DEFAULT_ENTITY: &str = "default";
@@ -196,41 +197,29 @@ impl StorageBackend for InMemoryStorage {
         // Each leg sees the staged effects of earlier legs in this journal.
         let mut staged: BTreeMap<Arc<str>, LotEdits> = BTreeMap::new();
         for leg in &command.ledger_entries {
-            let (account_id, units) = match leg {
-                LedgerEntryCommand::Debit {
-                    account_id, units, ..
-                }
-                | LedgerEntryCommand::Credit {
-                    account_id, units, ..
-                } => (account_id, units),
-            };
+            let account_id = leg.account_id();
             if !entity.ledger_accounts.contains_key(account_id) {
                 return Err(StorageError::AccountNotFound(account_id.to_string()));
             }
-            if let (Some(count), Some(lots)) = (units, entity.lot_stores.get(account_id)) {
+            if let Some(lots) = entity.lot_stores.get(account_id) {
+                let Some(action) = leg.lot_action()? else {
+                    continue;
+                };
                 let edits = staged.entry(account_id.clone()).or_default();
-                match leg {
-                    LedgerEntryCommand::Debit { amount, .. } => {
-                        edits.purchases.push(LotItem {
-                            date: command.date,
-                            units: *count,
-                            cost_per_unit: if count.is_zero() {
-                                Decimal::ZERO
-                            } else {
-                                amount.checked_div(*count).ok_or_else(|| {
-                                    StorageError::Other("invalid unit cost".into())
-                                })?
-                            },
-                            total_cost: *amount,
-                            dimensions: command.dimensions.clone(),
-                        });
-                    }
-                    LedgerEntryCommand::Credit { .. } => {
+                match action {
+                    LotAction::Purchase { units, price, cost } => edits.purchases.push(LotItem {
+                        date: command.date,
+                        units,
+                        cost_per_unit: price,
+                        total_cost: cost,
+                        dimensions: command.dimensions.clone(),
+                    }),
+                    LotAction::Deplete { units, method } => {
                         edits.deplete(
                             lots,
                             Some(command.date),
-                            *count,
-                            &CostMethod::Fifo,
+                            units,
+                            &method,
                             &command.dimensions,
                         )?;
                     }
@@ -260,21 +249,58 @@ impl StorageBackend for InMemoryStorage {
 
         entity.journals.insert(jid, entry);
         for leg in &command.ledger_entries {
-            let (id, amount) = match leg {
-                LedgerEntryCommand::Debit {
-                    account_id, amount, ..
-                } => (account_id, *amount),
-                LedgerEntryCommand::Credit {
-                    account_id, amount, ..
-                } => (account_id, -*amount),
-            };
-            entity
+            let account = entity
                 .ledger_accounts
-                .get_mut(id)
-                .expect("validated above")
-                .add_entry(command.date, jid, amount, &command.dimensions);
+                .get_mut(leg.account_id())
+                .expect("validated above");
+            account.add_entry(
+                command.date,
+                jid,
+                leg.signed_amount(&account.account_type),
+                &command.dimensions,
+            );
         }
         Ok(())
+    }
+
+    fn report_balances(
+        &self,
+        entity_id: &str,
+        from: Option<Date>,
+        to: Date,
+    ) -> Result<Vec<dblentry_core::TrialBalanceItem>, StorageError> {
+        if from.is_some_and(|start| start > to) {
+            return Err(StorageError::Other("report end precedes start".into()));
+        }
+        let _session = self.session.lock();
+        let entities = self.entities.read().unwrap();
+        let Some(entity) = entities.get(entity_id) else {
+            return Ok(vec![]);
+        };
+        let mut items = Vec::new();
+        for (id, account) in &entity.ledger_accounts {
+            if from.is_some()
+                && !matches!(
+                    account.account_type,
+                    AccountType::Income | AccountType::Expense
+                )
+            {
+                continue;
+            }
+            let mut total = ExactSum::default();
+            for (_, day) in account.days.range((
+                from.map_or(Bound::Unbounded, Bound::Included),
+                Bound::Included(to),
+            )) {
+                total.merge(&day.total);
+            }
+            items.push(dblentry_core::TrialBalanceItem {
+                account_id: id.clone(),
+                account_type: account.account_type.clone(),
+                balance: total.finish()?,
+            });
+        }
+        Ok(items)
     }
 
     fn get_balance(
@@ -624,10 +650,6 @@ impl LedgerStore {
         amount: Decimal,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) {
-        let amount = match self.account_type {
-            AccountType::Asset | AccountType::Expense => amount,
-            AccountType::Liability | AccountType::Equity | AccountType::Income => -amount,
-        };
         let day = self.days.entry(date).or_insert(LedgerDay::new());
         day.add_entry(journal_id, amount, dimensions);
     }

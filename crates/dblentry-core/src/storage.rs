@@ -112,6 +112,15 @@ pub trait StorageBackend: Send + Sync {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError>;
+    /// Ordered, entity-scoped totals through `to` (inclusive). With a start date,
+    /// sum only income/expense activity in the inclusive period. Without one,
+    /// return every account, including accounts with no matching postings.
+    fn report_balances(
+        &self,
+        entity_id: &str,
+        from: Option<Date>,
+        to: Date,
+    ) -> Result<Vec<crate::TrialBalanceItem>, StorageError>;
     fn get_statement(
         &self,
         entity_id: &str,

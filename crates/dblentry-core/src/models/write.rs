@@ -79,3 +79,61 @@ pub struct SetRateCommand {
     pub date: Date,
     pub rate: Decimal,
 }
+
+/// Inventory effects of ordinary journal legs. SELL plans depletion separately.
+pub enum LotAction {
+    Purchase {
+        units: Decimal,
+        cost: Decimal,
+        price: Decimal,
+    },
+    Deplete {
+        units: Decimal,
+        method: super::CostMethod,
+    },
+}
+
+impl LedgerEntryCommand {
+    pub fn account_id(&self) -> &Arc<str> {
+        match self {
+            Self::Debit { account_id, .. } | Self::Credit { account_id, .. } => account_id,
+        }
+    }
+
+    /// Ledger balances are positive on an account's normal side.
+    pub fn signed_amount(&self, account_type: &super::AccountType) -> Decimal {
+        use super::AccountType::*;
+        let debit = match self {
+            Self::Debit { amount, .. } => *amount,
+            Self::Credit { amount, .. } => -*amount,
+        };
+        match account_type {
+            Asset | Expense => debit,
+            Liability | Income | Equity => -debit,
+        }
+    }
+
+    pub fn lot_action(&self) -> Result<Option<LotAction>, crate::StorageError> {
+        use crate::StorageError;
+        let units = match self {
+            Self::Debit { units, .. } | Self::Credit { units, .. } => *units,
+        };
+        let Some(units) = units else { return Ok(None) };
+        if units <= Decimal::ZERO {
+            return Err(StorageError::Other("Journal units must be positive".into()));
+        }
+        Ok(Some(match self {
+            Self::Debit { amount, .. } => LotAction::Purchase {
+                units,
+                cost: *amount,
+                price: amount
+                    .checked_div(units)
+                    .ok_or_else(|| StorageError::Other("invalid unit cost".into()))?,
+            },
+            Self::Credit { .. } => LotAction::Deplete {
+                units,
+                method: super::CostMethod::Fifo,
+            },
+        }))
+    }
+}
