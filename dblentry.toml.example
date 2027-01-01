@@ -15,6 +15,7 @@ backend = "memory"
 # sqlite_path = "dblentry.db"
 # PostgreSQL connection string (only used when backend = "postgres")
 # postgres_url = "host=localhost user=dblentry password=dblentry dbname=dblentry"
+# postgres_pool_size = 8  # maximum connections per server process
 
 [auth]
 enabled = false

@@ -235,13 +235,26 @@ impl StatementExecutor {
                 "script requires a fresh transaction".into(),
             ));
         }
-        let _session = self.storage.session_lock().lock();
+        let _session = self.storage.script_lock().map(|lock| lock.lock());
         let outer = self.storage.begin_transaction()?;
         let mut script = ScriptTransaction {
             storage: self.storage.as_ref(),
             outer: Some(outer),
             context: context.clone(),
         };
+        let mut entity = context.entity_id.as_ref();
+        let mut writers = std::collections::BTreeSet::new();
+        for statement in statements {
+            match statement {
+                Statement::UseEntity(name) => entity = name,
+                Statement::Get(_) | Statement::Begin | Statement::Commit | Statement::Rollback => {}
+                _ => {
+                    writers.insert(entity);
+                }
+            }
+        }
+        self.storage
+            .prepare_script(&writers.into_iter().collect::<Vec<_>>())?;
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
             results.push(self.execute_statement(&mut script.context, statement)?);

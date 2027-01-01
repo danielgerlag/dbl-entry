@@ -41,6 +41,7 @@ macro_rules! backend_test {
     };
 }
 
+mod postgres_pool;
 mod precision;
 
 fn register_functions(

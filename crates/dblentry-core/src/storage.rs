@@ -53,6 +53,16 @@ pub trait StorageBackend: Send + Sync {
         &FALLBACK
     }
 
+    /// A pool can provide one isolated connection per batch instead of taking the store lock.
+    fn script_lock(&self) -> Option<&crate::transactions::SessionLock> {
+        Some(self.session_lock())
+    }
+
+    /// Establish a consistent read snapshot or coordinate writes to the specified books.
+    fn prepare_script(&self, _write_entities: &[&str]) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     // Entity management
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError>;
     fn list_entities(&self) -> Vec<Arc<str>>;
