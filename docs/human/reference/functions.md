@@ -1,5 +1,8 @@
 # Functions
 
+Functions reject missing or extra arguments. Functions that support filtering accept one optional dimension expression such as `Desk='A'`. Passing a bare value or a second filter returns an error. Inventory reports require an existing unit-tracked account. For empty holdings, `units` and `cost_basis` return zero and `lots` returns an empty list. Even with zero units, `market_value` and `unrealized_gain` require a rate on or before the requested date and return `NoRateFound` if none exists.
+
+
 All built-in functions available in FQL `GET` expressions.
 
 ## Account Functions

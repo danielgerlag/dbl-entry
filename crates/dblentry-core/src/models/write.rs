@@ -17,6 +17,23 @@ pub struct CreateJournalCommand {
 impl CreateJournalCommand {
     /// Check resolved amounts, including implicit amounts, unit prices and generated postings.
     pub fn validate_balance(&self) -> Result<(), crate::StorageError> {
+        self.balanced_total().map(|_| ())
+    }
+
+    /// Generated journals must post their calculated amount on each side.
+    /// Ordinary compound journals may use a different header amount.
+    pub fn validate_generated_amount(&self) -> Result<(), crate::StorageError> {
+        let total = self.balanced_total()?;
+        if total != self.amount {
+            return Err(crate::StorageError::UnbalancedJournal(format!(
+                "posting total {total} differs from calculated amount {}",
+                self.amount
+            )));
+        }
+        Ok(())
+    }
+
+    fn balanced_total(&self) -> Result<Decimal, crate::StorageError> {
         use crate::StorageError::UnbalancedJournal;
         let (mut debits, mut credits) = (Decimal::ZERO, Decimal::ZERO);
         let (mut has_debit, mut has_credit) = (false, false);
@@ -50,7 +67,7 @@ impl CreateJournalCommand {
                 "total debits ({debits}) != total credits ({credits})"
             )));
         }
-        Ok(())
+        Ok(debits)
     }
 }
 

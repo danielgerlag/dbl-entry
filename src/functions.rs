@@ -11,11 +11,31 @@ use crate::{
     storage::StorageBackend,
 };
 
-/// Extract an optional dimension argument from function args at the given index.
-fn extract_dimension_arg(args: &[DataValue], index: usize) -> Option<(Arc<str>, Arc<DataValue>)> {
+type Dimension = (Arc<str>, Arc<DataValue>);
+
+fn check_arity(
+    name: &str,
+    args: &[DataValue],
+    min: usize,
+    max: usize,
+) -> Result<(), EvaluationError> {
+    if !(min..=max).contains(&args.len()) {
+        return Err(EvaluationError::InvalidArgumentCount(format!(
+            "{name} received {} arguments",
+            args.len()
+        )));
+    }
+    Ok(())
+}
+
+fn extract_dimension_arg(
+    args: &[DataValue],
+    index: usize,
+) -> Result<Option<&Dimension>, EvaluationError> {
     match args.get(index) {
-        Some(DataValue::Dimension((key, val))) => Some((key.clone(), val.clone())),
-        _ => None,
+        Some(DataValue::Dimension(dimension)) => Ok(Some(dimension)),
+        None => Ok(None),
+        _ => Err(EvaluationError::InvalidArgument("dimension".into())),
     }
 }
 
@@ -35,6 +55,7 @@ impl ScalarFunction for Balance {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("balance", &args, 2, 3)?;
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -49,11 +70,7 @@ impl ScalarFunction for Balance {
             }
         };
 
-        let dimension = match args.get(2) {
-            Some(DataValue::Dimension(dimension)) => Some(dimension),
-            None => None,
-            _ => return Err(EvaluationError::InvalidArgument("dimension".to_string())),
-        };
+        let dimension = extract_dimension_arg(&args, 2)?;
 
         let result = self.storage.get_balance(
             context.get_entity_id(),
@@ -82,6 +99,7 @@ impl ScalarFunction for Statement {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("statement", &args, 3, 4)?;
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -97,11 +115,7 @@ impl ScalarFunction for Statement {
             _ => return Err(EvaluationError::InvalidArgument("to".to_string())),
         };
 
-        let dimension = match args.get(3) {
-            Some(DataValue::Dimension(dimension)) => Some(dimension),
-            None => None,
-            _ => return Err(EvaluationError::InvalidArgument("dimension".to_string())),
-        };
+        let dimension = extract_dimension_arg(&args, 3)?;
 
         let result = self.storage.get_statement(
             context.get_entity_id(),
@@ -131,6 +145,7 @@ impl ScalarFunction for TrialBalance {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("trial_balance", &args, 1, 1)?;
         let effective_date = match args.first() {
             Some(DataValue::Date(dt)) => dt,
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
@@ -161,6 +176,7 @@ impl ScalarFunction for IncomeStatement {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("income_statement", &args, 2, 2)?;
         let from = match args.first() {
             Some(DataValue::Date(dt)) => *dt,
             _ => return Err(EvaluationError::InvalidArgument("from_date".to_string())),
@@ -216,8 +232,9 @@ impl ScalarFunction for AccountCount {
     fn call(
         &self,
         context: &ExpressionEvaluationContext,
-        _args: Vec<DataValue>,
+        args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("account_count", &args, 0, 0)?;
         let count = self
             .storage
             .try_list_accounts(context.get_entity_id())?
@@ -244,6 +261,7 @@ impl ScalarFunction for Convert {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("convert", &args, 3, 3)?;
         let amount = match args.first() {
             Some(DataValue::Money(m)) => *m,
             Some(DataValue::Int(i)) => Decimal::from(*i),
@@ -285,6 +303,7 @@ impl ScalarFunction for FxRate {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("fx_rate", &args, 2, 2)?;
         let rate_id = match args.first() {
             Some(DataValue::String(s)) => s.clone(),
             Some(DataValue::AccountId(s)) => s.clone(),
@@ -312,6 +331,7 @@ impl ScalarFunction for Round {
         _context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("round", &args, 1, 2)?;
         let value = match args.first() {
             Some(DataValue::Money(m)) => *m,
             Some(DataValue::Int(i)) => Decimal::from(*i),
@@ -342,6 +362,7 @@ impl ScalarFunction for Abs {
         _context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("abs", &args, 1, 1)?;
         match args.first() {
             Some(DataValue::Money(m)) => Ok(DataValue::Money(m.abs())),
             Some(DataValue::Int(i)) => Ok(DataValue::Int(
@@ -361,6 +382,7 @@ impl ScalarFunction for Min {
         _context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("min", &args, 2, 2)?;
         let a = match args.first() {
             Some(DataValue::Money(m)) => *m,
             Some(DataValue::Int(i)) => Decimal::from(*i),
@@ -384,6 +406,7 @@ impl ScalarFunction for Max {
         _context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("max", &args, 2, 2)?;
         let a = match args.first() {
             Some(DataValue::Money(m)) => *m,
             Some(DataValue::Int(i)) => Decimal::from(*i),
@@ -415,6 +438,7 @@ impl ScalarFunction for Units {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("units", &args, 2, 3)?;
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -425,13 +449,10 @@ impl ScalarFunction for Units {
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
-        let dim = extract_dimension_arg(&args, 2);
-        let total = self.storage.get_total_units_at(
-            context.get_entity_id(),
-            account_id,
-            date,
-            dim.as_ref(),
-        )?;
+        let dim = extract_dimension_arg(&args, 2)?;
+        let total =
+            self.storage
+                .get_total_units_at(context.get_entity_id(), account_id, date, dim)?;
         Ok(DataValue::Money(total))
     }
 }
@@ -453,6 +474,7 @@ impl ScalarFunction for MarketValue {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("market_value", &args, 2, 3)?;
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -463,13 +485,10 @@ impl ScalarFunction for MarketValue {
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
-        let dim = extract_dimension_arg(&args, 2);
-        let units = self.storage.get_total_units_at(
-            context.get_entity_id(),
-            account_id,
-            date,
-            dim.as_ref(),
-        )?;
+        let dim = extract_dimension_arg(&args, 2)?;
+        let units =
+            self.storage
+                .get_total_units_at(context.get_entity_id(), account_id, date, dim)?;
         let rate_id = self
             .storage
             .try_get_unit_rate_id(context.get_entity_id(), account_id)?
@@ -504,6 +523,7 @@ impl ScalarFunction for UnrealizedGain {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("unrealized_gain", &args, 2, 3)?;
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -514,13 +534,10 @@ impl ScalarFunction for UnrealizedGain {
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
-        let dim = extract_dimension_arg(&args, 2);
-        let units = self.storage.get_total_units_at(
-            context.get_entity_id(),
-            account_id,
-            date,
-            dim.as_ref(),
-        )?;
+        let dim = extract_dimension_arg(&args, 2)?;
+        let units =
+            self.storage
+                .get_total_units_at(context.get_entity_id(), account_id, date, dim)?;
         let rate_id = self
             .storage
             .try_get_unit_rate_id(context.get_entity_id(), account_id)?
@@ -536,7 +553,7 @@ impl ScalarFunction for UnrealizedGain {
         let market_value = multiply_amount(units, rate)?;
         let cost_basis =
             self.storage
-                .get_balance(context.get_entity_id(), account_id, date, dim.as_ref())?;
+                .get_balance(context.get_entity_id(), account_id, date, dim)?;
 
         Ok(DataValue::Money(add_amount(market_value, -cost_basis)?))
     }
@@ -559,6 +576,7 @@ impl ScalarFunction for CostBasis {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("cost_basis", &args, 2, 3)?;
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -569,20 +587,17 @@ impl ScalarFunction for CostBasis {
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
-        let dim = extract_dimension_arg(&args, 2);
-        let units = self.storage.get_total_units_at(
-            context.get_entity_id(),
-            account_id,
-            date,
-            dim.as_ref(),
-        )?;
+        let dim = extract_dimension_arg(&args, 2)?;
+        let units =
+            self.storage
+                .get_total_units_at(context.get_entity_id(), account_id, date, dim)?;
         if units == Decimal::ZERO {
             return Ok(DataValue::Money(Decimal::ZERO));
         }
 
-        let lots =
-            self.storage
-                .get_lots_at(context.get_entity_id(), account_id, date, dim.as_ref())?;
+        let lots = self
+            .storage
+            .get_lots_at(context.get_entity_id(), account_id, date, dim)?;
         let mut total = dblentry_core::decimal::ExactSum::default();
         for lot in lots {
             total.push(lot.total_cost);
@@ -612,6 +627,7 @@ impl ScalarFunction for Lots {
         context: &ExpressionEvaluationContext,
         args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
+        check_arity("lots", &args, 2, 3)?;
         let account_id = match args.first() {
             Some(DataValue::AccountId(id)) => id,
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
@@ -622,10 +638,10 @@ impl ScalarFunction for Lots {
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
-        let dim = extract_dimension_arg(&args, 2);
-        let lots =
-            self.storage
-                .get_lots_at(context.get_entity_id(), account_id, date, dim.as_ref())?;
+        let dim = extract_dimension_arg(&args, 2)?;
+        let lots = self
+            .storage
+            .get_lots_at(context.get_entity_id(), account_id, date, dim)?;
         Ok(DataValue::Lots(lots))
     }
 }

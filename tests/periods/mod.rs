@@ -303,3 +303,183 @@ backend_test!(
         assert_eq!(sales.balance, rust_decimal::Decimal::from(100));
     }
 );
+
+backend_test!(
+    generated_journals_must_match_the_calculated_amount,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{OPEN_BOOKS} CREATE ACCOUNT @gain INCOME;
+            CREATE RATE Daily; SET RATE Daily 0.1 2024-01-01;
+            CREATE JOURNAL 2024-01-01, 100, 'base' FOR Client='A' DEBIT @bank, CREDIT @equity;"
+            ),
+        );
+        let accrue = "ACCRUE @bank FROM 2024-01-01 TO 2024-01-02 WITH RATE Daily BY Client
+            INTO JOURNAL 2024-02-01, 'interest'";
+        let distribute =
+            "DISTRIBUTE 100 FROM 2024-01-01 TO 2024-02-29 PERIOD MONTHLY DESCRIPTION 'allocation'";
+        for generated in [accrue, distribute] {
+            let sql = format!("{DEPOSIT} {generated} DEBIT @bank 300, CREDIT @gain 300;");
+            let error = exec
+                .execute_script(ctx, &lexer::parse(&sql).unwrap())
+                .unwrap_err();
+            assert!(error.to_string().contains("calculated amount"), "{error}");
+            let rows = run_batch(exec, ctx, CHECK_BANK);
+            assert_money(
+                &rows[0].variables["bank"],
+                "100",
+                "invalid override rolls back batch",
+            );
+        }
+        let rows = run_batch(
+            exec,
+            ctx,
+            &format!(
+                "
+            {accrue} DEBIT @bank, CREDIT @gain 15, CREDIT @equity 5;
+            {distribute} DEBIT @bank 50, CREDIT @gain 25, CREDIT @equity 25;
+            GET balance(@bank,2024-12-31) AS bank, balance(@gain,2024-12-31) AS gain;"
+            ),
+        );
+        let result = &rows.last().unwrap().variables;
+        assert_money(
+            &result["bank"],
+            "220",
+            "20 interest plus two 50 installments",
+        );
+        assert_money(&result["gain"], "65", "explicit split legs");
+    }
+);
+
+backend_test!(
+    reject_extra_or_malformed_report_filters,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        use dblentry::evaluator::EvaluationError;
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{OPEN_BOOKS} CREATE RATE Price; SET RATE Price 10 2024-01-01;
+            CREATE ACCOUNT @fund ASSET UNITS 'Price';
+            CREATE JOURNAL 2024-01-01, 10, 'buy' FOR Client='A', Project='X'
+                DEBIT @fund 1 UNITS AT 10, CREDIT @bank;"
+            ),
+        );
+        for prefix in [
+            "balance(@bank,2024-12-31",
+            "statement(@bank,2024-01-01,2024-12-31",
+            "units(@fund,2024-12-31",
+            "lots(@fund,2024-12-31",
+            "market_value(@fund,2024-12-31",
+            "cost_basis(@fund,2024-12-31",
+            "unrealized_gain(@fund,2024-12-31",
+        ] {
+            for filter in ["'A'", "Client='A',Project='X'"] {
+                let sql = format!("{DEPOSIT} GET {prefix},{filter}) AS report;");
+                let error = exec
+                    .execute_script(ctx, &lexer::parse(&sql).unwrap())
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        EvaluationError::InvalidArgument(_)
+                            | EvaluationError::InvalidArgumentCount(_)
+                    ),
+                    "{sql}: {error}"
+                );
+            }
+            run_batch(exec, ctx, &format!("GET {prefix},Client='A') AS report;"));
+        }
+        for query in [
+            "trial_balance(2024-01-01,Client='A')",
+            "income_statement(2024-01-01,2024-01-02,Client='A')",
+            "account_count(Client='A')",
+        ] {
+            let sql = format!("GET {query} AS result;");
+            assert!(matches!(
+                exec.execute_script(ctx, &lexer::parse(&sql).unwrap()),
+                Err(EvaluationError::InvalidArgumentCount(_))
+            ));
+        }
+        let rows = run_batch(exec, ctx, CHECK_BANK);
+        assert_money(
+            &rows[0].variables["bank"],
+            "-10",
+            "failed filters roll back batch",
+        );
+    }
+);
+
+backend_test!(
+    missing_accounts_do_not_look_like_empty_accounts,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{OPEN_BOOKS} CREATE RATE Price; SET RATE Price 10 2024-01-01;
+            CREATE ACCOUNT @fund ASSET UNITS 'Price';"
+            ),
+        );
+        for name in [
+            "units",
+            "lots",
+            "market_value",
+            "cost_basis",
+            "unrealized_gain",
+        ] {
+            for account in ["missing", "bank"] {
+                let sql = format!("GET {name}(@{account},2024-01-01) AS result;");
+                let err = exec
+                    .execute_script(ctx, &lexer::parse(&sql).unwrap())
+                    .expect_err(&sql);
+                if account == "missing" {
+                    assert!(
+                        matches!(
+                            err,
+                            dblentry::evaluator::EvaluationError::StorageError(
+                                dblentry_core::StorageError::AccountNotFound(_)
+                            )
+                        ),
+                        "{err}"
+                    );
+                } else {
+                    assert!(err.to_string().contains("not a unit account"), "{err}");
+                }
+            }
+            let rows = run_batch(
+                exec,
+                ctx,
+                &format!("GET {name}(@fund,2024-01-01) AS result;"),
+            );
+            let value = &rows[0].variables["result"];
+            if name == "lots" {
+                assert_eq!(*value, DataValue::Lots(vec![]));
+            } else {
+                assert_money(value, "0", name);
+            }
+        }
+        let accrue = "ACCRUE @missing FROM 2024-01-01 TO 2024-01-02 WITH RATE Price BY Client
+            INTO JOURNAL 2024-02-01, 'interest' DEBIT @bank, CREDIT @equity;";
+        let stmts = lexer::parse(&format!("{DEPOSIT} {accrue}")).unwrap();
+        assert!(matches!(
+            exec.execute_script(ctx, &stmts),
+            Err(dblentry::evaluator::EvaluationError::StorageError(
+                dblentry_core::StorageError::AccountNotFound(_)
+            ))
+        ));
+        let rows = run_batch(
+            exec,
+            ctx,
+            &format!("{} {CHECK_BANK}", accrue.replace("@missing", "@bank")),
+        );
+        assert_eq!(rows[0].journals_created, 0);
+        assert_money(
+            &rows.last().unwrap().variables["bank"],
+            "0",
+            "missing accrual rollback",
+        );
+    }
+);

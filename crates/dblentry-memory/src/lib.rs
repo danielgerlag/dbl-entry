@@ -502,6 +502,9 @@ impl StorageBackend for InMemoryStorage {
         let entity = entities
             .get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
+        if !entity.ledger_accounts.contains_key(account_id) {
+            return Err(StorageError::AccountNotFound(account_id.into()));
+        }
         match entity.lot_stores.get(account_id) {
             Some(store) => Ok(store.open_lots_filtered(date, dimension)),
             None => Err(StorageError::Other(format!(
@@ -532,6 +535,9 @@ impl StorageBackend for InMemoryStorage {
         let entity = entities
             .get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
+        if !entity.ledger_accounts.contains_key(account_id) {
+            return Err(StorageError::AccountNotFound(account_id.into()));
+        }
         match entity.lot_stores.get(account_id) {
             Some(store) => store.total_units_filtered(date, dimension),
             None => Err(StorageError::Other(format!(

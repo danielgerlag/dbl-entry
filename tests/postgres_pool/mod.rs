@@ -418,6 +418,15 @@ fn postgres_split_preserves_legacy_basis() {
     }
     let (db, mut client, entity) = seed_lots("1");
     db.create_entity(&entity).unwrap();
+    db.create_account(
+        &entity,
+        &dblentry_core::AccountExpression {
+            id: "fund".into(),
+            account_type: dblentry_core::AccountType::Asset,
+            unit_rate_id: Some("Price".into()),
+        },
+    )
+    .unwrap();
     client
         .execute(
             "UPDATE lots SET cost_per_unit='1' WHERE entity_id=$1 AND journal_id='earlier'",
