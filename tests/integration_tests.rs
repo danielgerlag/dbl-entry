@@ -43,6 +43,7 @@ macro_rules! backend_test {
 
 mod atomic;
 mod lot_costs;
+mod periods;
 mod postgres_pool;
 mod precision;
 mod receipts;
