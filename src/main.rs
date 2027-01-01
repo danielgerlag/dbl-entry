@@ -15,7 +15,7 @@ use dblentry::api::v1::nl::{nl_handler, NlState};
 use dblentry::api::v1::schema::{schema_entity, schema_overview, SchemaState};
 use dblentry::api::v1::spec::fql_spec_handler;
 use dblentry::auth::auth_middleware;
-use dblentry::config::{CliArgs, Config};
+use dblentry::config::{Backend, CliArgs, Config};
 use dblentry::functions::{Statement, TrialBalance};
 use dblentry::grpc::{pb::dbl_entry_server::DblEntryServer, DblEntryService};
 use dblentry::idempotency::IdempotencyStore;
@@ -86,7 +86,7 @@ struct HealthResponse {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = CliArgs::parse();
-    let config = Config::load(&cli);
+    let config = Config::load(&cli)?;
 
     // Initialize tracing
     let filter =
@@ -112,19 +112,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fmt().with_env_filter(filter).init();
     }
 
-    let storage: Arc<dyn StorageBackend> = match config.storage.backend.as_str() {
-        "sqlite" => {
+    let storage: Arc<dyn StorageBackend> = match config.storage.backend {
+        Backend::Sqlite => {
             tracing::info!(path = %config.storage.sqlite_path, "Using SQLite storage backend");
             Arc::new(SqliteStorage::new(&config.storage.sqlite_path)?)
         }
-        "postgres" => {
+        Backend::Postgres => {
             tracing::info!("Using PostgreSQL storage backend");
             Arc::new(PostgresStorage::with_pool_size(
                 &config.storage.postgres_url,
                 config.storage.postgres_pool_size,
             )?)
         }
-        _ => {
+        Backend::Memory => {
             tracing::info!("Using in-memory storage backend");
             Arc::new(InMemoryStorage::new())
         }
