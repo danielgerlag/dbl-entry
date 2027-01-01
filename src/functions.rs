@@ -191,6 +191,7 @@ impl ScalarFunction for IncomeStatement {
 
         // Net income = income - expenses
         items.push(TrialBalanceItem {
+            is_net_income: true,
             account_id: "NET_INCOME".into(),
             account_type: AccountType::Income,
             balance: net.finish()?,

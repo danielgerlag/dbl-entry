@@ -33,6 +33,7 @@ export interface StatementTxn {
 export type AccountTypeDto = 'asset' | 'liability' | 'equity' | 'income' | 'expense'
 
 export interface TrialBalanceItemDto {
+  is_net_income?: boolean
   account_id: string
   account_type: AccountTypeDto
   balance: string

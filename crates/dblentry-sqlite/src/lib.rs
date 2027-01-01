@@ -572,6 +572,7 @@ impl StorageBackend for SqliteStorage {
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))
             };
             items.push(dblentry_core::TrialBalanceItem {
+                is_net_income: false,
                 account_id: read(0)?.into(),
                 account_type: str_to_account_type(&read(1)?),
                 balance: decimal_value(&read(2)?)?,

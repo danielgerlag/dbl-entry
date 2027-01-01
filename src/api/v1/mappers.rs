@@ -74,6 +74,7 @@ fn map_trial_balance_item(item: &TrialBalanceItem) -> TrialBalanceItemDto {
     };
 
     TrialBalanceItemDto {
+        is_net_income: item.is_net_income,
         account_id: item.account_id.to_string(),
         account_type: serde_json::to_value(&item.account_type)
             .ok()

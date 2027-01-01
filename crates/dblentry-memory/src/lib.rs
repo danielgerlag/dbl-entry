@@ -295,6 +295,7 @@ impl StorageBackend for InMemoryStorage {
                 total.merge(&day.total);
             }
             items.push(dblentry_core::TrialBalanceItem {
+                is_net_income: false,
                 account_id: id.clone(),
                 account_type: account.account_type.clone(),
                 balance: total.finish()?,

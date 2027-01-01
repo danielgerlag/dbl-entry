@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { executeFqlV1, getResultValue, type TrialBalanceItemDto } from '../api/client'
 import { useEntityStore } from './entity'
 
@@ -9,38 +9,47 @@ export const useDblEntryStore = defineStore('dblentry', () => {
   const loading = ref(false)
   const error = ref<string | null>(null)
   const effectiveDate = ref(new Date().toISOString().slice(0, 10))
+  const entityStore = useEntityStore()
+  let latest = 0
+
+  function invalidate() {
+    latest++
+    trialBalance.value = []
+    accountCount.value = 0
+    loading.value = false
+    error.value = null
+  }
+
+  // Invalidate synchronously even if the view has unmounted or a date
+  // changes twice before the next render.
+  watch([() => entityStore.activeEntity, effectiveDate], invalidate, { flush: 'sync' })
 
   async function fetchDashboard() {
+    invalidate()
+    const request = latest
     loading.value = true
-    error.value = null
     try {
-      const entityStore = useEntityStore()
-      const date = effectiveDate.value
       const resp = await executeFqlV1(
-        `GET trial_balance(${date}) AS tb, account_count() AS count`,
+        `GET trial_balance(${effectiveDate.value}) AS tb, account_count() AS count`,
         entityStore.activeEntity
       )
+      if (request !== latest) return
       if (!resp.success) {
-        error.value = resp.error || 'Unknown error'
+        error.value = typeof resp.error === 'string' ? resp.error : 'Dashboard request failed'
         return
       }
-      // Reset before parsing — ensures stale data is cleared
-      trialBalance.value = []
-      accountCount.value = 0
-
-      const tbVal = getResultValue(resp, 'tb')
-      if (tbVal && tbVal.type === 'trial_balance') {
-        trialBalance.value = tbVal.value
+      const tb = getResultValue(resp, 'tb')
+      const count = getResultValue(resp, 'count')
+      if (tb?.type !== 'trial_balance' || count?.type !== 'int') {
+        error.value = 'Incomplete dashboard response'
+        return
       }
-
-      const countVal = getResultValue(resp, 'count')
-      if (countVal && countVal.type === 'int') {
-        accountCount.value = countVal.value
-      }
-    } catch (e: any) {
-      error.value = e.message
+      trialBalance.value = tb.value
+      accountCount.value = count.value
+    } catch (e) {
+      if (request === latest) error.value = e instanceof Error ? e.message : 'Dashboard request failed'
     } finally {
-      loading.value = false
+      if (request === latest) loading.value = false
     }
   }
 

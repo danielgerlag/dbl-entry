@@ -276,3 +276,30 @@ backend_test!(
         }
     }
 );
+
+backend_test!(
+    income_summary_is_distinct_from_a_real_net_income_account,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        let rows = run_batch(
+            exec,
+            ctx,
+            "CREATE ACCOUNT @bank ASSET;
+            CREATE ACCOUNT @NET_INCOME INCOME; CREATE ACCOUNT @fee EXPENSE;
+            CREATE JOURNAL 2024-01-01, 100, 'sales' DEBIT @bank, CREDIT @NET_INCOME;
+            CREATE JOURNAL 2024-01-01, 25, 'expense' CREDIT @bank, DEBIT @fee;
+            GET income_statement(2024-01-01, 2024-12-31) AS report;",
+        );
+        let DataValue::TrialBalance(items) = &rows.last().unwrap().variables["report"] else {
+            panic!()
+        };
+        assert_eq!(items.len(), 3);
+        assert_eq!(items.iter().filter(|i| i.is_net_income).count(), 1);
+        let net = items.iter().find(|i| i.is_net_income).unwrap();
+        assert_eq!(net.balance, rust_decimal::Decimal::from(75));
+        let sales = items
+            .iter()
+            .find(|i| !i.is_net_income && i.account_id.as_ref() == "NET_INCOME")
+            .unwrap();
+        assert_eq!(sales.balance, rust_decimal::Decimal::from(100));
+    }
+);

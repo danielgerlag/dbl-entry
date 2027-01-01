@@ -55,6 +55,10 @@ fn format_trial_balance(items: &[TrialBalanceItem]) -> String {
     table.add_empty_row();
 
     for item in items {
+        if item.is_net_income {
+            table.add_row(row!["Net income (summary)", "", item.balance]);
+            continue;
+        }
         match item.account_type {
             AccountType::Asset | AccountType::Expense => {
                 table.add_row(row![item.account_id, item.balance, ""]);

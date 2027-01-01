@@ -69,6 +69,7 @@ pub enum DataValueDto {
 
 #[derive(Serialize)]
 pub struct TrialBalanceItemDto {
+    pub is_net_income: bool,
     pub account_id: String,
     pub account_type: String,
     pub balance: String,

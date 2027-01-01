@@ -13,7 +13,7 @@ These rules apply to FQL on memory, SQLite and PostgreSQL. Dates are calendar da
 
 `balance`, `trial_balance`, `units`, `lots`, `cost_basis`, `market_value` and `unrealized_gain` include all applicable activity through the requested day. Rates use the last setting on or before that day. Redeclaring a rate preserves its history.
 
-Statements and income statements include both endpoints. The trial balance shows every account, including unused accounts. Income statements sum only income and expense postings in the period, omit zero movements and append `NET_INCOME` equal to income minus expenses. A single-day period includes that whole day.
+Statements and income statements include both endpoints. The trial balance shows every account, including unused accounts. Income statements sum only income and expense postings in the period, omit zero movements and append `NET_INCOME` equal to income minus expenses. Identify the summary by `is_net_income: true` in structured results. Real accounts, including an account named `NET_INCOME`, have `is_net_income: false`. A single-day period includes that whole day.
 
 ## Accruals
 
