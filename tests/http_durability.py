@@ -122,8 +122,15 @@ def verify_retries(args, backend, directory, port, entity):
         if status != 500 or data["error"]["code"] != "ACCOUNT_NOT_FOUND":
             raise AssertionError((status, data))
         if backend == "sqlite":
-            # Force a failure between the journal insert and outer COMMIT.
+            # Another process holds the writer lock past SQLite’s busy timeout.
             with contextlib.closing(sqlite3.connect(directory / "test.db")) as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    if keyed(port, key, script)[0] != 409:
+                        raise AssertionError("busy receipt should be retryable")
+                finally:
+                    db.rollback()
+                # Force a failure between the journal insert and outer COMMIT.
                 db.execute("CREATE TRIGGER fail_receipt BEFORE UPDATE OF response ON dblentry_receipts "
                            "BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END")
                 try:

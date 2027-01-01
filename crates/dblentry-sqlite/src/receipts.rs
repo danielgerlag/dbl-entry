@@ -3,7 +3,7 @@ use dblentry_core::{
     receipts::{Claim, RequestLog},
     StorageError,
 };
-use rusqlite::params;
+use rusqlite::{params, ErrorCode};
 
 fn db(error: rusqlite::Error) -> StorageError {
     StorageError::DatabaseError(error.to_string())
@@ -22,9 +22,19 @@ impl RequestLog for SqliteStorage {
             "INSERT INTO dblentry_receipts (request_key, fingerprint, expires_at) VALUES (?1, ?2, 0)
              ON CONFLICT(request_key) DO UPDATE SET fingerprint=excluded.fingerprint, response=NULL, expires_at=0
              WHERE dblentry_receipts.expires_at <= ?3",
-             params![key, fingerprint, now]).map_err(db)?;
-        if inserted == 1 {
-            return Ok(Claim::New);
+             params![key, fingerprint, now]);
+        match inserted {
+            Ok(1) => return Ok(Claim::New),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                return Ok(Claim::Busy)
+            }
+            Err(error) => return Err(db(error)),
+            _ => {}
         }
         let (stored, response): (String, String) = conn
             .query_row(
