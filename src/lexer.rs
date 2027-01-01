@@ -218,8 +218,13 @@ peg::parser! {
         // variables. If it consumed the required delimiter as an operand
         // after "% or" or "% and", retry this field with that boundary.
         rule case_field(stops: Delimiters) -> Expression
-            = e:expression() &(__+ delimiter(stops)) { e }
-            / e:expression_before(stops) &(__+ delimiter(stops)) { e }
+            = e:expression() &(__* delimiter(stops)) { e }
+            / e:expression_before(stops) &(__* delimiter(stops)) { e }
+
+        // The same identifier can occur earlier in the field. Treat it as
+        // a stop only where a complete clause can actually be parsed.
+        rule case_boundary(stops: Delimiters)
+            = &delimiter(stops) (then_clause() / when_expression() / else_expression() kw_end() / kw_end())
 
         // END terminates a CASE branch, but is also a legal variable name.
         rule case_result() -> Expression
@@ -234,8 +239,12 @@ peg::parser! {
             / case_field(&["WHEN", "ELSE"])
 
         #[cache]
+        rule then_clause() -> Expression
+            = kw_then() __+ value:then_result() __+ &((kw_when() / kw_else() / kw_end()) !alpha_num()) { value }
+
+        #[cache]
         rule when_expression() -> (Expression, Expression)
-            = kw_when() __+ when:case_field(&["THEN"]) __+ kw_then() __+ then:then_result() __+ { (when, then) }
+            = kw_when() __+ when:case_field(&["THEN"]) __+ then:then_clause() { (when, then) }
 
         #[cache]
         rule else_expression() -> Expression
@@ -255,7 +264,7 @@ peg::parser! {
                 // A percentage ending a comparison can precede AND or OR.
                 // Outside a comparison those names remain modulo operands,
                 // including before subtraction or a CASE terminator.
-                a:(@) __* op:comparison() __* p:percentage() &(__+ (kw_and() / kw_or()) !alpha_num() __* !delimiter(stops) logical_operand()) {
+                a:(@) __* op:comparison() __* p:percentage() &(__+ (kw_and() / kw_or()) !alpha_num() __* !case_boundary(stops) logical_operand()) {
                     op(a, UnaryExpression::literal(p))
                 }
                 a:(@) __* op:comparison() __* b:@ { op(a, b) }

@@ -660,6 +660,16 @@ backend_test!(
             );
             assert_eq!(rows[0].variables["branch"], DataValue::Int(1), "{keyword}");
         }
+        let branches = run_batch(
+            exec,
+            ctx,
+            "GET CASE(1)WHEN 1 THEN 2 END AS compact,
+                 CASE WHEN 30% > 10% AND then AND 0 < 17% or THEN -1 ELSE 0 END AS combined,
+                 CASE WHEN 30% > 10% AND then AND 0 < 17% and THEN (1) ELSE 0 END AS parens;",
+        );
+        assert_eq!(branches[0].variables["compact"], DataValue::Int(2));
+        assert_eq!(branches[0].variables["combined"], DataValue::Int(-1));
+        assert_eq!(branches[0].variables["parens"], DataValue::Int(1));
         ctx.variables.insert(
             "end".into(),
             DataValue::Map([("enabled".into(), DataValue::Bool(true))].into()),
