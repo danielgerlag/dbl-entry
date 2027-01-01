@@ -751,11 +751,39 @@ impl StatementExecutor {
         let eval_ctx: ExpressionEvaluationContext = context.into();
         let mut result = ExecutionResult::new();
 
+        // Reserve named fields first, including aliases that follow anonymous columns.
+        let mut reserved = std::collections::BTreeSet::new();
+        for name in get
+            .elements
+            .iter()
+            .filter_map(ExpressionEvaluator::projection_name)
+        {
+            if !reserved.insert(name) {
+                return Err(EvaluationError::InvalidArgument(format!(
+                    "duplicate GET name: {name}"
+                )));
+            }
+        }
+        let mut anonymous = 0usize;
         for expr in &get.elements {
-            let (key, value) = self
+            let key = match ExpressionEvaluator::projection_name(expr) {
+                Some(name) => Arc::from(name),
+                None => loop {
+                    anonymous += 1;
+                    let name = if anonymous == 1 {
+                        "expression".to_owned()
+                    } else {
+                        format!("expression_{anonymous}")
+                    };
+                    if !reserved.contains(name.as_str()) {
+                        break Arc::from(name);
+                    }
+                },
+            };
+            let value = self
                 .expression_evaluator
-                .evaluate_projection_field(&eval_ctx, expr)?;
-            result.variables.insert(key.into(), value);
+                .evaluate_expression(&eval_ctx, expr)?;
+            result.variables.insert(key, value);
         }
 
         Ok(result)

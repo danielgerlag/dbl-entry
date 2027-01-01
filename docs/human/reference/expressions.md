@@ -94,3 +94,5 @@ identifier.key
 
 - Searched `CASE WHEN`, `NOT`, `AND` and `OR` require Boolean conditions. Both logical operands are evaluated, even if the first determines the result. Use a nested `CASE` to guard an expression that must only run conditionally. Missing parameters and unsupported arithmetic operand pairs raise errors. Use `IS NULL` to test an explicit null.
 - Fractional exponents are reduced to a fraction. The root and power must fit exactly in ledger decimals. For example, `4 ^ 0.5` returns 2 and `(-32) ^ 0.2` returns −2. Inexact results such as `2 ^ 0.5` and non-real results such as `(-4) ^ 0.5` reject the script.
+
+Compact `YYYY-MM-DD` tokens must be valid calendar dates in every expression. Write `2025 - 02 - 29` with spaces for subtraction. Percentage comparisons can be joined directly with `AND` and `OR`, as in `30% > 10% AND 10% < 20%`. Between numeric operands, `17%5` still means remainder.

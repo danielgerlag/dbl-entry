@@ -121,10 +121,15 @@ peg::parser! {
             = "''" { '\'' }
             / c:$([^ '\'' | '\n' | '\r']) { c.chars().next().unwrap() }
 
-        rule date() -> Date
-            = year:$(num()*<4,4>) "-" month:$(num()*<2,2>) "-" day:$(num()*<2,2>) {?
+        // Reserve compact calendar tokens even when calendar validation fails.
+        // Otherwise PEG backtracking interprets an invalid date as subtraction.
+        rule calendar_token() -> (&'input str, &'input str, &'input str)
+            = y:$(num()*<4,4>) "-" m:$(num()*<2,2>) "-" d:$(num()*<2,2>) { (y, m, d) }
 
-                let year = year.parse::<i32>().or(Err("invalid year")).unwrap();
+        rule date() -> Date
+            = parts:calendar_token() {?
+                let (year, month, day) = parts;
+                let year = year.parse::<i32>().or(Err("invalid year"))?;
                 let month = month.parse::<u8>().or(Err("invalid month"))?;
                 let day = day.parse::<u8>().or(Err("invalid day"))?;
 
@@ -146,6 +151,7 @@ peg::parser! {
             = __* ("," / ";" / ")" / "]" / "=" / "<" / ">" / "!=" / ![_])
             / __+ (kw_as() __+ ident()
                  / kw_in() __* "["
+                 / (kw_and() / kw_or()) !alpha_num() !(__* (kw_as() __+ / "," / ";" / ")" / "]" / ![_]))
                  / (kw_debit() / kw_credit() / kw_proceeds()) __+ "@"
                  / kw_method() __+ cost_method()
                  / kw_description() __+
@@ -156,7 +162,7 @@ peg::parser! {
             = p:percentage() &percentage_boundary() { p }
             / r:real() { Literal::Real(r) }
             / d:date() { Literal::Date(d) }
-            / i:integer() { Literal::Integer(i) }
+            / !calendar_token() i:integer() { Literal::Integer(i) }
             / b:boolean() { Literal::Boolean(b) }
             / t:text() { Literal::Text(t) }
             / a:account_id() { Literal::Account(a) }
