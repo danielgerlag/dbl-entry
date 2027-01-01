@@ -18,8 +18,8 @@ const AS_OF: &str = "WITH visible AS (
     WHERE l.entity_id=?1 AND l.account_id=?2 AND l.date <= ?3
       AND decimal_positive(COALESCE(h.units_remaining,l.units_remaining))
       AND (?4 IS NULL OR EXISTS (
-          SELECT 1 FROM lot_dimensions d WHERE d.lot_id=l.id AND d.dimension_key=?4
-            AND (d.dimension_value=?5 OR instr(d.dimension_value, ?5 || '/') = 1)
+          SELECT 1 FROM lot_dimensions d WHERE d.lot_id=l.id AND d.dimension_key=?4 AND d.dimension_type=?6
+            AND (d.dimension_value=?5 OR d.dimension_type='string' AND instr(d.dimension_value, ?5 || '/') = 1)
       ))
 )";
 
@@ -30,14 +30,17 @@ pub(super) fn read_units(
     date: Date,
     dimension: Option<&(Arc<str>, Arc<DataValue>)>,
 ) -> Result<Decimal, StorageError> {
-    let (key, value) = dimension
-        .map(|(k, v)| (Some(k.as_ref()), data_value_to_str(v)))
-        .unwrap_or_default();
+    let (key, kind, value) = if let Some((k, v)) = dimension {
+        let (kind, value) = encode(v)?;
+        (Some(k.as_ref()), kind, value)
+    } else {
+        (None, "", String::new())
+    };
     let query = format!("{AS_OF} SELECT decimal_sum(units) FROM visible");
     let total: String = conn
         .query_row(
             &query,
-            params![entity_id, account_id, date_to_str(date), key, value],
+            params![entity_id, account_id, date_to_str(date), key, value, kind],
             |row| row.get(0),
         )
         .map_err(db_error)?;
@@ -51,11 +54,14 @@ pub(super) fn read_lots(
     date: Date,
     dimension: Option<&(Arc<str>, Arc<DataValue>)>,
 ) -> Result<Vec<LotItem>, StorageError> {
-    let (key, value) = dimension
-        .map(|(k, v)| (Some(k.as_ref()), data_value_to_str(v)))
-        .unwrap_or_default();
+    let (key, kind, value) = if let Some((k, v)) = dimension {
+        let (kind, value) = encode(v)?;
+        (Some(k.as_ref()), kind, value)
+    } else {
+        (None, "", String::new())
+    };
     let query = format!(
-        "{AS_OF} SELECT v.id,v.date,v.units,v.price,v.cost,d.dimension_key,d.dimension_value
+        "{AS_OF} SELECT v.id,v.date,v.units,v.price,v.cost,d.dimension_key,d.dimension_value,d.dimension_type
         FROM visible v LEFT JOIN lot_dimensions d ON d.lot_id=v.id ORDER BY v.date,v.id"
     );
     let mut result: Vec<LotItem> = Vec::new();
@@ -67,7 +73,8 @@ pub(super) fn read_lots(
             account_id,
             date_to_str(date),
             key,
-            value
+            value,
+            kind
         ])
         .map_err(db_error)?;
     while let Some(row) = rows.next().map_err(db_error)? {
@@ -96,7 +103,7 @@ pub(super) fn read_lots(
             let value: String = row.get(6).map_err(db_error)?;
             result.last_mut().expect("current lot").dimensions.insert(
                 Arc::from(key),
-                Arc::new(DataValue::String(Arc::from(value))),
+                decode(&row.get::<_, String>(7).map_err(db_error)?, &value)?,
             );
         }
     }
@@ -125,10 +132,13 @@ pub(super) fn selected_lots(
     for (key, value) in dimensions {
         let k = values.len() + 1;
         let v = k + 1;
+        let ty = v + 1;
         query.push_str(&format!(" AND EXISTS(SELECT 1 FROM lot_dimensions d WHERE d.lot_id=lots.id
-            AND d.dimension_key=?{k} AND (d.dimension_value=?{v} OR instr(d.dimension_value, ?{v} || '/') = 1))"));
+            AND d.dimension_key=?{k} AND d.dimension_type=?{ty} AND (d.dimension_value=?{v} OR d.dimension_type='string' AND instr(d.dimension_value, ?{v} || '/') = 1))"));
         values.push(key.to_string());
-        values.push(data_value_to_str(value));
+        let (kind, text) = encode(value)?;
+        values.push(text);
+        values.push(kind.to_owned());
     }
     query.push_str(" ORDER BY date,id");
     let mut lots = Vec::new();

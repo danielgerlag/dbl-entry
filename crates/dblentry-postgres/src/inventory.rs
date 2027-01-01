@@ -18,8 +18,8 @@ const AS_OF: &str = "WITH visible AS (
     WHERE l.entity_id=$1 AND l.account_id=$2 AND l.date <= $3
       AND COALESCE(h.units_remaining,l.units_remaining)::NUMERIC > 0
       AND ($4::TEXT IS NULL OR EXISTS (
-          SELECT 1 FROM lot_dimensions d WHERE d.lot_id=l.id AND d.dimension_key=$4
-            AND (d.dimension_value=$5 OR starts_with(d.dimension_value, $5 || '/'))
+          SELECT 1 FROM lot_dimensions d WHERE d.lot_id=l.id AND d.dimension_key=$4 AND d.dimension_type=$6
+            AND (d.dimension_value=$5 OR d.dimension_type='string' AND starts_with(d.dimension_value, $5 || '/'))
       ))
 )";
 
@@ -30,14 +30,24 @@ pub(super) fn read_units(
     date: Date,
     dimension: Option<&(Arc<str>, Arc<DataValue>)>,
 ) -> Result<Decimal, StorageError> {
-    let (key, value) = dimension
-        .map(|(k, v)| (Some(k.as_ref()), data_value_to_str(v)))
-        .unwrap_or_default();
+    let (key, kind, value) = if let Some((k, v)) = dimension {
+        let (kind, value) = encode(v)?;
+        (Some(k.as_ref()), kind, value)
+    } else {
+        (None, "", String::new())
+    };
     let query = format!("{AS_OF} SELECT COALESCE(SUM(units::NUMERIC),0)::TEXT FROM visible");
     let total: String = client
         .query_one(
             &query,
-            &[&entity_id, &account_id, &date_to_str(date), &key, &value],
+            &[
+                &entity_id,
+                &account_id,
+                &date_to_str(date),
+                &key,
+                &value,
+                &kind,
+            ],
         )
         .map_err(db_error)?
         .get(0);
@@ -51,11 +61,14 @@ pub(super) fn read_lots(
     date: Date,
     dimension: Option<&(Arc<str>, Arc<DataValue>)>,
 ) -> Result<Vec<LotItem>, StorageError> {
-    let (key, value) = dimension
-        .map(|(k, v)| (Some(k.as_ref()), data_value_to_str(v)))
-        .unwrap_or_default();
+    let (key, kind, value) = if let Some((k, v)) = dimension {
+        let (kind, value) = encode(v)?;
+        (Some(k.as_ref()), kind, value)
+    } else {
+        (None, "", String::new())
+    };
     let query = format!(
-        "{AS_OF} SELECT v.id,v.date,v.units,v.price,v.cost,d.dimension_key,d.dimension_value
+        "{AS_OF} SELECT v.id,v.date,v.units,v.price,v.cost,d.dimension_key,d.dimension_value,d.dimension_type
         FROM visible v LEFT JOIN lot_dimensions d ON d.lot_id=v.id ORDER BY v.date,v.id"
     );
     let mut result: Vec<LotItem> = Vec::new();
@@ -63,7 +76,14 @@ pub(super) fn read_lots(
     for row in client
         .query(
             &query,
-            &[&entity_id, &account_id, &date_to_str(date), &key, &value],
+            &[
+                &entity_id,
+                &account_id,
+                &date_to_str(date),
+                &key,
+                &value,
+                &kind,
+            ],
         )
         .map_err(db_error)?
     {
@@ -90,10 +110,11 @@ pub(super) fn read_lots(
         let key: Option<String> = row.get(5);
         if let Some(key) = key {
             let value: String = row.get(6);
-            result.last_mut().expect("current lot").dimensions.insert(
-                Arc::from(key),
-                Arc::new(DataValue::String(Arc::from(value))),
-            );
+            result
+                .last_mut()
+                .expect("current lot")
+                .dimensions
+                .insert(Arc::from(key), decode(row.get(7), &value)?);
         }
     }
     Ok(result)
@@ -121,10 +142,13 @@ pub(super) fn selected_lots(
     for (key, value) in dimensions {
         let k = values.len() + 1;
         let v = k + 1;
+        let ty = v + 1;
         query.push_str(&format!(" AND EXISTS(SELECT 1 FROM lot_dimensions d WHERE d.lot_id=lots.id
-            AND d.dimension_key=${k} AND (d.dimension_value=${v} OR starts_with(d.dimension_value, ${v} || '/')))"));
+            AND d.dimension_key=${k} AND d.dimension_type=${ty} AND (d.dimension_value=${v} OR d.dimension_type='string' AND starts_with(d.dimension_value, ${v} || '/')))"));
         values.push(key.to_string());
-        values.push(data_value_to_str(value));
+        let (kind, text) = encode(value)?;
+        values.push(text);
+        values.push(kind.to_owned());
     }
     query.push_str(" ORDER BY date,id FOR UPDATE");
     let mut lots = Vec::new();

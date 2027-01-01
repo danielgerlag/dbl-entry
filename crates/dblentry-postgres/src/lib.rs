@@ -1,4 +1,5 @@
 use dblentry_core::depletion::Holding;
+use dblentry_core::dimensions::{decode, encode};
 use dblentry_core::models::write::LotAction;
 mod inventory;
 mod receipts;
@@ -207,6 +208,9 @@ impl PostgresStorage {
             );
 
             CREATE INDEX IF NOT EXISTS idx_pg_lot_account ON lots(entity_id, account_id);
+            ALTER TABLE journal_dimensions ADD COLUMN IF NOT EXISTS dimension_type TEXT NOT NULL DEFAULT 'string';
+            ALTER TABLE ledger_entry_dimensions ADD COLUMN IF NOT EXISTS dimension_type TEXT NOT NULL DEFAULT 'string';
+            ALTER TABLE lot_dimensions ADD COLUMN IF NOT EXISTS dimension_type TEXT NOT NULL DEFAULT 'string';
             CREATE INDEX IF NOT EXISTS idx_pg_lot_dims ON lot_dimensions(lot_id, dimension_key, dimension_value);
             ",
             )
@@ -271,25 +275,6 @@ fn escape_like(s: &str) -> String {
         }
     }
     result
-}
-
-fn data_value_to_str(dv: &DataValue) -> String {
-    match dv {
-        DataValue::Null => "null".to_string(),
-        DataValue::Bool(b) => b.to_string(),
-        DataValue::Int(i) => i.to_string(),
-        DataValue::Money(m) => m.to_string(),
-        DataValue::Percentage(p) => p.to_string(),
-        DataValue::String(s) => s.to_string(),
-        DataValue::Date(d) => date_to_str(*d),
-        DataValue::List(items) => format!("{:?}", items),
-        DataValue::Map(map) => format!("{:?}", map),
-        DataValue::AccountId(id) => id.to_string(),
-        DataValue::Dimension((name, value)) => format!("{}={}", name, data_value_to_str(value)),
-        DataValue::Statement(stmt) => format!("{:?}", stmt),
-        DataValue::TrialBalance(items) => format!("{:?}", items),
-        DataValue::Lots(lots) => format!("{:?}", lots),
-    }
 }
 
 impl StorageBackend for PostgresStorage {
@@ -481,12 +466,12 @@ impl StorageBackend for PostgresStorage {
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         for (k, v) in &command.dimensions {
-            let dim_val = data_value_to_str(v);
+            let (kind, dim_val) = encode(v)?;
             client
                 .execute(
-                    "INSERT INTO journal_dimensions (journal_id, dimension_key, dimension_value)
-                     VALUES ($1, $2, $3)",
-                    &[&jid, &k.as_ref(), &dim_val],
+                    "INSERT INTO journal_dimensions (journal_id, dimension_key, dimension_value, dimension_type)
+                     VALUES ($1, $2, $3, $4)",
+                    &[&jid, &k.as_ref(), &dim_val, &kind],
                 )
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         }
@@ -524,12 +509,12 @@ impl StorageBackend for PostgresStorage {
             let le_id: i64 = le_row.get(0);
 
             for (k, v) in &command.dimensions {
-                let dim_val = data_value_to_str(v);
+                let (kind, dim_val) = encode(v)?;
                 client
                     .execute(
-                        "INSERT INTO ledger_entry_dimensions (ledger_entry_id, dimension_key, dimension_value)
-                         VALUES ($1, $2, $3)",
-                        &[&le_id, &k.as_ref(), &dim_val],
+                        "INSERT INTO ledger_entry_dimensions (ledger_entry_id, dimension_key, dimension_value, dimension_type)
+                         VALUES ($1, $2, $3, $4)",
+                        &[&le_id, &k.as_ref(), &dim_val, &kind],
                     )
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             }
@@ -556,12 +541,12 @@ impl StorageBackend for PostgresStorage {
 
                     let lot_id: i64 = lot_row.get(0);
                     for (k, v) in &command.dimensions {
-                        let dim_val = data_value_to_str(v);
+                        let (kind, dim_val) = encode(v)?;
                         client
                             .execute(
-                                "INSERT INTO lot_dimensions (lot_id, dimension_key, dimension_value)
-                                 VALUES ($1, $2, $3)",
-                                &[&lot_id, &k.as_ref(), &dim_val],
+                                "INSERT INTO lot_dimensions (lot_id, dimension_key, dimension_value, dimension_type)
+                                 VALUES ($1, $2, $3, $4)",
+                                &[&lot_id, &k.as_ref(), &dim_val, &kind],
                             )
                             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                     }
@@ -644,7 +629,7 @@ impl StorageBackend for PostgresStorage {
 
         let total_str: String = match dimension {
             Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
+                let (kind, dim_val_str) = encode(dim_val)?;
                 let escaped_dim_val_str = escape_like(&dim_val_str);
                 let row = client
                     .query_one(
@@ -652,9 +637,9 @@ impl StorageBackend for PostgresStorage {
                          FROM ledger_entries le
                          JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                          WHERE le.entity_id = $1 AND le.account_id = $2 AND le.date <= $3
-                           AND led.dimension_key = $4
-                           AND (led.dimension_value = $5 OR led.dimension_value LIKE $6 || '/%' ESCAPE '\\')",
-                        &[&entity_id, &account_id, &date_str, &dim_key.as_ref(), &dim_val_str, &escaped_dim_val_str],
+                           AND led.dimension_key = $4 AND led.dimension_type = $7
+                           AND (led.dimension_value = $5 OR led.dimension_type='string' AND led.dimension_value LIKE $6 || '/%' ESCAPE '\\')",
+                        &[&entity_id, &account_id, &date_str, &dim_key.as_ref(), &dim_val_str, &escaped_dim_val_str, &kind],
                     )
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 row.get(0)
@@ -719,7 +704,7 @@ impl StorageBackend for PostgresStorage {
         let balance_date_str = date_to_str(balance_date);
         let opening_str: String = match dimension {
             Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
+                let (kind, dim_val_str) = encode(dim_val)?;
                 let escaped_dim_val_str = escape_like(&dim_val_str);
                 let row = client
                     .query_one(
@@ -727,9 +712,9 @@ impl StorageBackend for PostgresStorage {
                          FROM ledger_entries le
                          JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                          WHERE le.entity_id = $1 AND le.account_id = $2 AND le.date <= $3
-                           AND led.dimension_key = $4
-                           AND (led.dimension_value = $5 OR led.dimension_value LIKE $6 || '/%' ESCAPE '\\')",
-                        &[&entity_id, &account_id, &balance_date_str, &dim_key.as_ref(), &dim_val_str, &escaped_dim_val_str],
+                           AND led.dimension_key = $4 AND led.dimension_type = $7
+                           AND (led.dimension_value = $5 OR led.dimension_type='string' AND led.dimension_value LIKE $6 || '/%' ESCAPE '\\')",
+                        &[&entity_id, &account_id, &balance_date_str, &dim_key.as_ref(), &dim_val_str, &escaped_dim_val_str, &kind],
                     )
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 row.get(0)
@@ -756,8 +741,8 @@ impl StorageBackend for PostgresStorage {
                  JOIN journals j ON j.id = le.journal_id
                  JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                  WHERE le.entity_id = $1 AND le.account_id = $2 AND le.date {} $3 AND le.date {} $4
-                   AND led.dimension_key = $5
-                   AND (led.dimension_value = $6 OR led.dimension_value LIKE $7 || '/%' ESCAPE '\\')
+                   AND led.dimension_key = $5 AND led.dimension_type = $8
+                   AND (led.dimension_value = $6 OR led.dimension_type='string' AND led.dimension_value LIKE $7 || '/%' ESCAPE '\\')
                  ORDER BY le.date, le.id",
                 from_op, to_op
             ),
@@ -773,7 +758,7 @@ impl StorageBackend for PostgresStorage {
 
         let rows = match dimension {
             Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
+                let (kind, dim_val_str) = encode(dim_val)?;
                 let escaped_dim_val_str = escape_like(&dim_val_str);
                 client
                     .query(
@@ -786,6 +771,7 @@ impl StorageBackend for PostgresStorage {
                             &dim_key.as_ref(),
                             &dim_val_str,
                             &escaped_dim_val_str,
+                            &kind,
                         ],
                     )
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?
@@ -829,12 +815,12 @@ impl StorageBackend for PostgresStorage {
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let rows = client.query(
-            "SELECT led.dimension_value, greatest(le.date, $4::text), SUM(le.amount::numeric)::text
+            "SELECT led.dimension_value, greatest(le.date, $4::text), SUM(le.amount::numeric)::text, led.dimension_type
              FROM ledger_entries le
              JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
              WHERE le.entity_id = $1 AND le.account_id = $2 AND led.dimension_key = $3
                AND le.date <= $5
-             GROUP BY 1, 2",
+             GROUP BY 1, 2, 4",
             &[&entity_id, &account_id, &dimension_key, &date_to_str(from), &date_to_str(to)]
         ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let mut movements = AccrualMovements::new();
@@ -842,7 +828,7 @@ impl StorageBackend for PostgresStorage {
             let value: &str = row.get(0);
             let day = str_to_date(row.get(1));
             let amount = decimal_value(row.get(2))?;
-            let key = Arc::new(DataValue::String(Arc::from(value)));
+            let key = decode(row.get(3), value)?;
             movements.entry(day).or_default().insert(key, amount);
         }
         Ok(movements)
@@ -864,7 +850,7 @@ impl StorageBackend for PostgresStorage {
         let lower_bound = (from != Date::MIN).then(|| date_to_str(from));
         let rows = client
             .query(
-                "SELECT DISTINCT led.dimension_value
+                "SELECT DISTINCT led.dimension_value,led.dimension_type
                  FROM ledger_entries le
                  JOIN ledger_entry_dimensions led ON led.ledger_entry_id = le.id
                  WHERE le.entity_id = $1 AND le.account_id = $2 AND led.dimension_key = $3
@@ -882,7 +868,7 @@ impl StorageBackend for PostgresStorage {
         let mut result = HashSet::new();
         for row in rows {
             let val: String = row.get(0);
-            result.insert(Arc::new(DataValue::String(Arc::from(val.as_str()))));
+            result.insert(decode(row.get(1), &val)?);
         }
         Ok(result)
     }
