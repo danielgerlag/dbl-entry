@@ -53,7 +53,7 @@ fn render(
             },
         })
     }
-    .map_err(|e| EvaluationError::General(e.to_string()))
+    .map_err(|e| EvaluationError::Internal(e.to_string()))
 }
 
 fn text_error(error: String) -> axum::response::Response {
@@ -79,30 +79,14 @@ pub async fn fql_handler_v1(
     counter!("fql_requests_total", 1);
     let start = std::time::Instant::now();
     let structured = wants_json(&headers);
-    let mut keys = headers.get_all("Idempotency-Key").iter();
-    let header = keys.next();
-    let request_key = if let Some(value) = header {
-        let Some(key) = value
-            .to_str()
-            .ok()
-            .filter(|k| !k.trim().is_empty() && keys.next().is_none())
-        else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": "Expected one non-empty Idempotency-Key"
-                })),
-            )
-                .into_response();
-        };
-        Some(RequestKey::new(&scope, key, &query, structured))
-    } else {
-        None
+    let header = match retry_header(&headers) {
+        Ok(header) => header,
+        Err(response) => return response,
     };
+    let request_key = header.map(|(_, key)| RequestKey::new(&scope, key, &query, structured));
     let respond = |status, mut response: axum::response::Response| {
         *response.status_mut() = status;
-        if let Some(key) = header {
+        if let Some((key, _)) = header {
             response
                 .headers_mut()
                 .insert("Idempotency-Key", key.clone());
@@ -160,7 +144,7 @@ pub async fn fql_handler_v1(
     .await
     .unwrap_or_else(|error| {
         tracing::error!(%error, "Script worker failed");
-        Err(EvaluationError::General("Script worker failed".into()))
+        Err(EvaluationError::Internal("Script worker failed".into()))
     });
     match result {
         Ok(Outcome::New(body)) => respond(StatusCode::OK, Json(body).into_response()),
@@ -182,217 +166,262 @@ pub async fn fql_handler_v1(
             tracing::error!("FQL execution error: {}", e);
             counter!("fql_errors_total", 1, "type" => "execution");
             respond(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::api::evaluation_status(&e),
                 if structured {
                     Json(mappers::error_response(mappers::map_evaluation_error(&e))).into_response()
                 } else {
-                    text_error(e.to_string())
+                    text_error(crate::api::public_error(&e))
                 },
             )
         }
     }
 }
 
-pub async fn batch_fql_handler(
-    State(exec): State<Arc<StatementExecutor>>,
-    Json(req): Json<BatchFqlRequest>,
-) -> impl IntoResponse {
-    counter!("fql_requests_total", 1);
-    let start = std::time::Instant::now();
-
-    if req.statements.len() > 100 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(BatchFqlResponse {
-                success: false,
-                results: vec![],
-                error: Some("Batch size exceeds maximum of 100 statements".to_string()),
-                metadata: FqlMetadataDto {
-                    statements_executed: 0,
-                    journals_created: 0,
-                },
-            }),
-        );
-    }
-
-    let eff_date = time::OffsetDateTime::now_utc().date();
-    let mut context = ExecutionContext::new(eff_date, QueryVariables::new());
-    let mut results = Vec::new();
-    let mut total_journals = 0usize;
-    let mut total_statements = 0usize;
-    let mut all_success = true;
-
-    if req.transaction {
-        // Transactional mode: parse all first, then execute as one script
-        let mut parsed_batches: Vec<(String, Vec<crate::ast::Statement>)> = Vec::new();
-        for entry in &req.statements {
-            match lexer::parse(&entry.fql) {
-                Ok(stmts) => parsed_batches.push((entry.id.clone(), stmts)),
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(BatchFqlResponse {
-                            success: false,
-                            results: vec![BatchResultEntry {
-                                id: entry.id.clone(),
-                                success: false,
-                                data: vec![],
-                                error: Some(format!("Parse error: {}", e)),
-                            }],
-                            error: Some(format!("Parse error in statement '{}': {}", entry.id, e)),
-                            metadata: FqlMetadataDto {
-                                statements_executed: 0,
-                                journals_created: 0,
-                            },
-                        }),
-                    );
-                }
-            }
-        }
-
-        let mut all_stmts = Vec::new();
-        let mut stmt_boundaries: Vec<(String, usize, usize)> = Vec::new();
-        for (id, stmts) in &parsed_batches {
-            let start_idx = all_stmts.len();
-            let count = stmts.len();
-            all_stmts.extend(stmts.iter().cloned());
-            stmt_boundaries.push((id.clone(), start_idx, count));
-        }
-
-        if all_stmts.len() > 1000 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(BatchFqlResponse {
-                    success: false,
-                    results: vec![],
-                    error: Some(format!(
-                        "Total statement count ({}) exceeds maximum of 1000",
-                        all_stmts.len()
-                    )),
-                    metadata: FqlMetadataDto {
-                        statements_executed: 0,
-                        journals_created: 0,
-                    },
-                }),
-            );
-        }
-
-        match exec.execute_script_async(&mut context, all_stmts).await {
-            Ok(script_results) => {
-                let mut result_idx = 0;
-                for (id, _, count) in &stmt_boundaries {
-                    let mut entry_data = Vec::new();
-                    let mut entry_journals = 0;
-                    for _ in 0..*count {
-                        if result_idx < script_results.len() {
-                            let r = &script_results[result_idx];
-                            entry_journals += r.journals_created;
-                            for (name, value) in &r.variables {
-                                entry_data.push(ResultEntryDto {
-                                    name: name.to_string(),
-                                    value: mappers::map_data_value(value),
-                                });
-                            }
-                            result_idx += 1;
-                        }
-                    }
-                    total_journals += entry_journals;
-                    total_statements += *count;
-                    results.push(BatchResultEntry {
-                        id: id.clone(),
-                        success: true,
-                        data: entry_data,
-                        error: None,
-                    });
-                }
-            }
-            Err(e) => {
-                let duration = start.elapsed();
-                histogram!("fql_request_duration_seconds", duration.as_secs_f64());
-                counter!("fql_errors_total", 1, "type" => "execution");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(BatchFqlResponse {
-                        success: false,
-                        results: vec![],
-                        error: Some(format!("{}", e)),
-                        metadata: FqlMetadataDto {
-                            statements_executed: 0,
-                            journals_created: 0,
-                        },
-                    }),
-                );
-            }
-        }
-    } else {
-        // Non-transactional mode: execute each entry independently
-        for entry in &req.statements {
-            match lexer::parse(&entry.fql) {
-                Ok(stmts) => {
-                    let mut entry_context =
-                        ExecutionContext::new(eff_date, context.variables.clone());
-                    match exec.execute_script_async(&mut entry_context, stmts).await {
-                        Ok(script_results) => {
-                            let mut entry_data = Vec::new();
-                            let mut entry_journals = 0;
-                            for r in &script_results {
-                                entry_journals += r.journals_created;
-                                for (name, value) in &r.variables {
-                                    entry_data.push(ResultEntryDto {
-                                        name: name.to_string(),
-                                        value: mappers::map_data_value(value),
-                                    });
-                                }
-                            }
-                            total_journals += entry_journals;
-                            total_statements += script_results.len();
-                            context.variables.extend(entry_context.variables);
-                            results.push(BatchResultEntry {
-                                id: entry.id.clone(),
-                                success: true,
-                                data: entry_data,
-                                error: None,
-                            });
-                        }
-                        Err(e) => {
-                            all_success = false;
-                            results.push(BatchResultEntry {
-                                id: entry.id.clone(),
-                                success: false,
-                                data: vec![],
-                                error: Some(format!("{}", e)),
-                            });
-                        }
-                    }
-                }
-                Err(e) => {
-                    all_success = false;
-                    results.push(BatchResultEntry {
-                        id: entry.id.clone(),
-                        success: false,
-                        data: vec![],
-                        error: Some(format!("Parse error: {}", e)),
-                    });
-                }
-            }
+#[allow(clippy::result_large_err)]
+fn retry_header(
+    headers: &HeaderMap,
+) -> Result<Option<(&axum::http::HeaderValue, &str)>, axum::response::Response> {
+    let mut values = headers.get_all("Idempotency-Key").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if let Ok(key) = value.to_str() {
+        if !key.trim().is_empty() && values.next().is_none() {
+            return Ok(Some((value, key)));
         }
     }
+    Err((
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"success":false,"error":"Expected one non-empty Idempotency-Key"})),
+    )
+        .into_response())
+}
 
-    let duration = start.elapsed();
-    histogram!("fql_request_duration_seconds", duration.as_secs_f64());
-    counter!("fql_statements_total", total_statements as u64);
-    counter!("fql_journals_created_total", total_journals as u64);
-
+fn batch_error(status: StatusCode, error: String) -> axum::response::Response {
     (
-        StatusCode::OK,
+        status,
         Json(BatchFqlResponse {
-            success: all_success,
-            results,
-            error: None,
+            success: false,
+            results: vec![],
+            error: Some(error),
             metadata: FqlMetadataDto {
-                statements_executed: total_statements,
-                journals_created: total_journals,
+                statements_executed: 0,
+                journals_created: 0,
             },
         }),
     )
+        .into_response()
+}
+
+pub async fn batch_fql_handler(
+    State(exec): State<Arc<StatementExecutor>>,
+    Extension(store): Extension<Arc<IdempotencyStore>>,
+    Extension(scope): Extension<CallerScope>,
+    headers: HeaderMap,
+    Json(req): Json<BatchFqlRequest>,
+) -> axum::response::Response {
+    counter!("fql_requests_total", 1);
+    let start = std::time::Instant::now();
+    let header = match retry_header(&headers) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    if req.statements.len() > 100 {
+        return batch_error(
+            StatusCode::BAD_REQUEST,
+            "Batch size exceeds maximum of 100 statements".into(),
+        );
+    }
+    let key = header.map(|(_, key)| {
+        RequestKey::tagged(
+            &scope,
+            key,
+            &serde_json::to_string(&req).expect("batch contains only strings and booleans"),
+            2,
+        )
+    });
+    let result = tokio::task::spawn_blocking(move || execute_batch(&exec, &store, key, req))
+        .await
+        .unwrap_or_else(|_| Err(EvaluationError::Internal("Batch worker failed".into())));
+    histogram!(
+        "fql_request_duration_seconds",
+        start.elapsed().as_secs_f64()
+    );
+    let mut response = match result {
+        Ok(Outcome::New(body)) => Json(body).into_response(),
+        Ok(Outcome::Replay(body)) => (StatusCode::ALREADY_REPORTED, Json(body)).into_response(),
+        Ok(Outcome::Conflict) => batch_error(
+            StatusCode::CONFLICT,
+            "Idempotency key already used with a different request".into(),
+        ),
+        Ok(Outcome::Busy) => {
+            batch_error(StatusCode::CONFLICT, "Request already in progress".into())
+        }
+        Err(e) => {
+            counter!("fql_errors_total",1,"type"=>"batch");
+            batch_error(
+                crate::api::evaluation_status(&e),
+                crate::api::public_error(&e),
+            )
+        }
+    };
+    if let Some((value, _)) = header {
+        response
+            .headers_mut()
+            .insert("Idempotency-Key", value.clone());
+    }
+    response
+}
+
+type Entry = (String, Result<Vec<crate::ast::Statement>, String>);
+
+fn execute_batch(
+    exec: &StatementExecutor,
+    store: &IdempotencyStore,
+    key: Option<RequestKey>,
+    req: BatchFqlRequest,
+) -> Result<Outcome, EvaluationError> {
+    let mut ctx = ExecutionContext::new(
+        time::OffsetDateTime::now_utc().date(),
+        QueryVariables::new(),
+    );
+    let mut entries = Vec::new();
+    let mut plan = Vec::new();
+    let mut count = 0;
+    for entry in req.statements {
+        let parsed = lexer::parse(&entry.fql)
+            .map_err(|e| format!("Parse error in statement '{}': {e}", entry.id));
+        match &parsed {
+            Err(e) if req.transaction => return Err(EvaluationError::InvalidArgument(e.clone())),
+            Ok(stmts) => {
+                count += stmts.len();
+                if count > 1000 {
+                    return Err(EvaluationError::InvalidArgument(
+                        "Batch exceeds maximum of 1000 statements".into(),
+                    ));
+                }
+                // Independent entries reset their entity, including in the outer
+                // writer-lock plan. The plan is never executed for partial batches.
+                if !req.transaction {
+                    plan.push(crate::ast::Statement::UseEntity(
+                        crate::storage::DEFAULT_ENTITY.into(),
+                    ));
+                }
+                plan.extend_from_slice(stmts);
+            }
+            _ => {}
+        }
+        entries.push((entry.id, parsed));
+    }
+    let keyed = key.is_some();
+    let run = |ctx: &mut ExecutionContext| {
+        let mut body = BatchFqlResponse {
+            success: true,
+            results: Vec::new(),
+            error: None,
+            metadata: FqlMetadataDto {
+                statements_executed: 0,
+                journals_created: 0,
+            },
+        };
+        if req.transaction {
+            let results = if keyed {
+                exec.run_statements(ctx, &plan)?
+            } else {
+                exec.execute_script(ctx, &plan)?
+            };
+            let mut rest = results.as_slice();
+            for (id, parsed) in entries {
+                let (group, tail) = rest.split_at(parsed.expect("validated").len());
+                push_results(&mut body, id, group);
+                rest = tail;
+            }
+        } else {
+            partial_batch(exec, ctx, entries, keyed, &mut body)?;
+        }
+        serde_json::to_value(body).map_err(|e| EvaluationError::Internal(e.to_string()))
+    };
+    let outcome = if let Some(key) = key {
+        store.execute_operation(exec, &mut ctx, &plan, &key, run)?
+    } else {
+        Outcome::New(run(&mut ctx)?)
+    };
+    if let Outcome::New(body) = &outcome {
+        counter!(
+            "fql_statements_total",
+            body["metadata"]["statements_executed"]
+                .as_u64()
+                .unwrap_or_default()
+        );
+        counter!(
+            "fql_journals_created_total",
+            body["metadata"]["journals_created"]
+                .as_u64()
+                .unwrap_or_default()
+        );
+    }
+    Ok(outcome)
+}
+
+fn partial_batch(
+    exec: &StatementExecutor,
+    ctx: &mut ExecutionContext,
+    entries: Vec<Entry>,
+    keyed: bool,
+    body: &mut BatchFqlResponse,
+) -> Result<(), EvaluationError> {
+    for (id, parsed) in entries {
+        let mut child = ExecutionContext::new(ctx.effective_date, ctx.variables.clone());
+        let result = parsed
+            .map_err(EvaluationError::InvalidArgument)
+            .and_then(|stmts| {
+                if keyed {
+                    // Separate savepoints preserve successful entries. Their receipt
+                    // and writes must survive a disconnect or a restart together.
+                    exec.run_batch_entry(&mut child, &stmts)
+                } else {
+                    exec.execute_script(&mut child, &stmts)
+                }
+            });
+        match result {
+            Ok(results) => {
+                ctx.variables = child.variables;
+                push_results(body, id, &results);
+            }
+            Err(e) => {
+                let status = crate::api::evaluation_status(&e);
+                if keyed && status.is_server_error() {
+                    return Err(e);
+                }
+                body.success = false;
+                body.results.push(BatchResultEntry {
+                    id,
+                    success: false,
+                    status: Some(status.as_u16()),
+                    data: vec![],
+                    error: Some(crate::api::public_error(&e)),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_results(body: &mut BatchFqlResponse, id: String, results: &[ExecutionResult]) {
+    let mut data = Vec::new();
+    for r in results {
+        body.metadata.journals_created += r.journals_created;
+        data.extend(r.variables.iter().map(|(name, value)| ResultEntryDto {
+            name: name.to_string(),
+            value: mappers::map_data_value(value),
+        }));
+    }
+    body.metadata.statements_executed += results.len();
+    body.results.push(BatchResultEntry {
+        id,
+        success: true,
+        status: None,
+        data,
+        error: None,
+    });
 }

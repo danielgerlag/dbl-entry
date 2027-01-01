@@ -14,6 +14,7 @@ use dblentry::api::v1::handlers::fql_handler_v1;
 use dblentry::api::v1::nl::{nl_handler, NlState};
 use dblentry::api::v1::schema::{schema_entity, schema_overview, SchemaState};
 use dblentry::api::v1::spec::fql_spec_handler;
+use dblentry::api::{evaluation_status, public_error};
 use dblentry::auth::auth_middleware;
 use dblentry::config::{Backend, CliArgs, Config};
 use dblentry::functions::{Statement, TrialBalance};
@@ -258,7 +259,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state.clone())
         .layer(middleware::from_fn(auth_middleware))
         .layer(Extension(auth_config))
-        .layer(Extension(idempotency_store))
+        .layer(Extension(idempotency_store.clone()))
         .layer(Extension(SchemaState {
             storage: storage.clone(),
             function_registry: function_registry.clone(),
@@ -293,7 +294,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let grpc_addr = format!("{}:{}", config.server.host, config.grpc.port)
             .parse()
             .expect("Invalid gRPC listen address");
-        let grpc_service = DblEntryService::new(state.clone(), storage.clone());
+        let grpc_service =
+            DblEntryService::with_store(state.clone(), storage.clone(), idempotency_store);
         tracing::info!("DblEntry gRPC listening on {}", grpc_addr);
 
         let grpc_server = tonic::transport::Server::builder()
@@ -432,13 +434,13 @@ async fn fql_handler(
             let resp = TextFqlResponse {
                 success: false,
                 results: vec![],
-                error: Some(format!("{}", e)),
+                error: Some(public_error(&e)),
                 metadata: TextFqlMetadata {
                     statements_executed: 0,
                     journals_created: 0,
                 },
             };
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(resp))
+            (evaluation_status(&e), Json(resp))
         }
     }
 }
@@ -818,7 +820,7 @@ async fn execute_fql_rest(
 
     let results = match exec.execute_script_async(&mut context, statements).await {
         Ok(results) => results,
-        Err(e) => return rest_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return rest_err(evaluation_status(&e), public_error(&e)),
     };
     for result in results {
         let s = format_execution_result(&result);

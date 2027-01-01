@@ -2628,7 +2628,8 @@ fn setup_postgres() -> (StatementExecutor, ExecutionContext) {
              DROP TABLE IF EXISTS journals CASCADE;
              DROP TABLE IF EXISTS rates CASCADE;
              DROP TABLE IF EXISTS accounts CASCADE;
-             DROP TABLE IF EXISTS sequence_counter CASCADE;",
+             DROP TABLE IF EXISTS sequence_counter CASCADE;
+             DROP TABLE IF EXISTS entities CASCADE;",
         )
         .expect("Failed to clean up PostgreSQL tables");
     drop(client);

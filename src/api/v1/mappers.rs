@@ -188,6 +188,11 @@ pub fn map_evaluation_error(e: &EvaluationError) -> ApiErrorDto {
             message: e.to_string(),
             details: None,
         },
+        EvaluationError::Internal(_) => ApiErrorDto {
+            code: "INTERNAL_ERROR".into(),
+            message: "Internal execution error".into(),
+            details: None,
+        },
         EvaluationError::General(msg) => ApiErrorDto {
             code: "GENERAL_ERROR".to_string(),
             message: msg.clone(),
@@ -233,7 +238,12 @@ pub fn map_storage_error(e: &StorageError) -> ApiErrorDto {
             message: e.to_string(),
             details: None,
         },
-        StorageError::DatabaseError(_) => ApiErrorDto {
+        StorageError::DuplicateAccount(_) => ApiErrorDto {
+            code: "ACCOUNT_ALREADY_EXISTS".into(),
+            message: e.to_string(),
+            details: None,
+        },
+        StorageError::IOError(_) | StorageError::DatabaseError(_) => ApiErrorDto {
             code: "STORAGE_ERROR".to_string(),
             message: "Internal storage error".to_string(),
             details: None,

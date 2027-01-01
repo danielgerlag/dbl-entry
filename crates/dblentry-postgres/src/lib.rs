@@ -324,12 +324,15 @@ impl StorageBackend for PostgresStorage {
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
-        client
+        let inserted = client
             .execute(
                 "INSERT INTO entities (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
                 &[&entity_id],
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        if inserted == 0 {
+            return Err(StorageError::EntityAlreadyExists(entity_id.into()));
+        }
         Ok(())
     }
 

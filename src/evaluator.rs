@@ -34,6 +34,8 @@ pub enum EvaluationError {
     NoRateFound,
     #[error("{0}")]
     General(String),
+    #[error("{0}")]
+    Internal(String),
 }
 
 pub type QueryVariables = BTreeMap<Arc<str>, DataValue>;

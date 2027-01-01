@@ -3,8 +3,11 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
 use crate::{
+    ast::{CreateCommand, Statement},
+    auth::CallerScope,
     display::{format_data_value, format_execution_result},
-    evaluator::QueryVariables,
+    evaluator::{EvaluationError, QueryVariables},
+    idempotency::{IdempotencyStore, Outcome, RequestKey},
     lexer,
     models::DataValue,
     statement_executor::{ExecutionContext, StatementExecutor},
@@ -50,14 +53,147 @@ fn resolve_entity_id(entity_id: &str) -> &str {
     }
 }
 
+#[allow(clippy::result_large_err)]
+fn retry_key<T: serde::Serialize>(
+    request: &Request<T>,
+    method: &str,
+) -> Result<Option<RequestKey>, Status> {
+    let mut headers = request.metadata().get_all("idempotency-key").iter();
+    let Some(value) = headers.next() else {
+        return Ok(None);
+    };
+    let key = value
+        .to_str()
+        .ok()
+        .filter(|k| !k.trim().is_empty() && headers.next().is_none())
+        .ok_or_else(|| Status::invalid_argument("Expected one non-empty idempotency-key"))?;
+    // The gRPC listener has no authenticated principal. Keep its anonymous
+    // namespace separate from HTTP. Canonicalize unordered protobuf maps.
+    let mut body = serde_json::to_value((method, request.get_ref()))
+        .map_err(|_| Status::internal("Invalid request"))?;
+    body.sort_all_objects();
+    Ok(Some(RequestKey::tagged(
+        &CallerScope([1; 32]),
+        key,
+        &body.to_string(),
+        3,
+    )))
+}
+
+fn script_response(
+    results: &[crate::statement_executor::ExecutionResult],
+) -> pb::ExecuteFqlResponse {
+    pb::ExecuteFqlResponse {
+        success: true,
+        results: results
+            .iter()
+            .map(format_execution_result)
+            .filter(|s| !s.trim().is_empty())
+            .collect(),
+        error: String::new(),
+        statements_executed: results.len() as i32,
+        journals_created: results.iter().map(|r| r.journals_created as i32).sum(),
+    }
+}
+
+fn rpc_error(error: EvaluationError) -> Status {
+    let message = crate::api::public_error(&error);
+    match crate::api::evaluation_status(&error).as_u16() {
+        400 => Status::invalid_argument(message),
+        404 => Status::not_found(message),
+        409 => Status::already_exists(message),
+        422 => Status::failed_precondition(message),
+        _ => Status::internal(message),
+    }
+}
+
 pub struct DblEntryService {
     executor: Arc<StatementExecutor>,
     storage: Arc<dyn StorageBackend>,
+    store: Arc<IdempotencyStore>,
 }
 
 impl DblEntryService {
     pub fn new(executor: Arc<StatementExecutor>, storage: Arc<dyn StorageBackend>) -> Self {
-        Self { executor, storage }
+        Self::with_store(executor, storage, Arc::new(IdempotencyStore::new(86400)))
+    }
+
+    pub fn with_store(
+        executor: Arc<StatementExecutor>,
+        storage: Arc<dyn StorageBackend>,
+        store: Arc<IdempotencyStore>,
+    ) -> Self {
+        Self {
+            executor,
+            storage,
+            store,
+        }
+    }
+
+    async fn write_fql(
+        &self,
+        fql: &str,
+        entity: &str,
+        key: Option<RequestKey>,
+    ) -> Result<Response<pb::ExecuteFqlResponse>, Status> {
+        let stmts = lexer::parse(fql).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.write(stmts, entity, key, false).await
+    }
+
+    async fn write(
+        &self,
+        stmts: Vec<Statement>,
+        entity: &str,
+        key: Option<RequestKey>,
+        raw: bool,
+    ) -> Result<Response<pb::ExecuteFqlResponse>, Status> {
+        let mut ctx = ExecutionContext::new(
+            time::OffsetDateTime::now_utc().date(),
+            QueryVariables::new(),
+        );
+        ctx.entity_id = Arc::from(resolve_entity_id(entity));
+        let exec = self.executor.clone();
+        let store = self.store.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let render = |results: &[crate::statement_executor::ExecutionResult]| {
+                serde_json::to_value(script_response(results))
+                    .map_err(|e| EvaluationError::Internal(e.to_string()))
+            };
+            if let Some(key) = key {
+                store.execute(&exec, &mut ctx, &stmts, &key, render)
+            } else {
+                render(&exec.execute_script(&mut ctx, &stmts)?).map(Outcome::New)
+            }
+        })
+        .await
+        .map_err(|_| Status::internal("Script worker failed"))?;
+        let replay = matches!(outcome, Ok(Outcome::Replay(_)));
+        let body = match outcome {
+            Ok(Outcome::New(body) | Outcome::Replay(body)) => body,
+            Ok(Outcome::Busy) => return Err(Status::aborted("Request in progress")),
+            Ok(Outcome::Conflict) => {
+                return Err(Status::already_exists(
+                    "Idempotency key already used with a different request",
+                ))
+            }
+            Err(e) if raw => {
+                return Ok(Response::new(pb::ExecuteFqlResponse {
+                    error: crate::api::public_error(&e),
+                    ..Default::default()
+                }))
+            }
+            Err(e) => return Err(rpc_error(e)),
+        };
+        let mut response = Response::new(
+            serde_json::from_value(body)
+                .map_err(|_| Status::internal("Invalid stored response"))?,
+        );
+        if replay {
+            response
+                .metadata_mut()
+                .insert("idempotency-replayed", "true".parse().unwrap());
+        }
+        Ok(response)
     }
 
     #[allow(clippy::result_large_err)]
@@ -76,7 +212,7 @@ impl DblEntryService {
         self.executor
             .execute_script_async(&mut context, statements)
             .await
-            .map_err(|e| Status::internal(format!("{}", e)))
+            .map_err(rpc_error)
     }
 }
 
@@ -86,70 +222,30 @@ impl DblEntry for DblEntryService {
         &self,
         request: Request<pb::ExecuteFqlRequest>,
     ) -> Result<Response<pb::ExecuteFqlResponse>, Status> {
+        let key = retry_key(&request, "ExecuteFql")?;
         let req = request.into_inner();
-        let entity_id = resolve_entity_id(&req.entity_id);
-
         let statements = match lexer::parse(&req.query) {
             Ok(s) => s,
             Err(e) => {
                 return Ok(Response::new(pb::ExecuteFqlResponse {
-                    success: false,
-                    results: vec![],
-                    error: format!("Parse error: {}", e),
-                    statements_executed: 0,
-                    journals_created: 0,
-                }));
-            }
-        };
-
-        let eff_date = time::OffsetDateTime::now_utc().date();
-        let mut context = ExecutionContext::new(eff_date, QueryVariables::new());
-        context.entity_id = Arc::from(entity_id);
-
-        match self
-            .executor
-            .execute_script_async(&mut context, statements)
-            .await
-        {
-            Ok(script_results) => {
-                let mut results = Vec::new();
-                let mut total_journals = 0i32;
-                for result in &script_results {
-                    total_journals += result.journals_created as i32;
-                    let result_str = format_execution_result(result);
-                    if !result_str.trim().is_empty() {
-                        results.push(result_str);
-                    }
-                }
-                Ok(Response::new(pb::ExecuteFqlResponse {
-                    success: true,
-                    results,
-                    error: String::new(),
-                    statements_executed: script_results.len() as i32,
-                    journals_created: total_journals,
+                    error: format!("Parse error: {e}"),
+                    ..Default::default()
                 }))
             }
-            Err(e) => Ok(Response::new(pb::ExecuteFqlResponse {
-                success: false,
-                results: vec![],
-                error: format!("{}", e),
-                statements_executed: 0,
-                journals_created: 0,
-            })),
-        }
+        };
+        self.write(statements, &req.entity_id, key, true).await
     }
 
     async fn create_entity(
         &self,
         request: Request<pb::CreateEntityRequest>,
     ) -> Result<Response<pb::CreateEntityResponse>, Status> {
-        let req = request.into_inner();
-        let storage = self.storage.clone();
-        tokio::task::spawn_blocking(move || storage.create_entity(&req.name))
-            .await
-            .map_err(|_| Status::internal("entity worker failed"))?
-            .map_err(|e| Status::internal(format!("{}", e)))?;
-        Ok(Response::new(pb::CreateEntityResponse { success: true }))
+        let key = retry_key(&request, "CreateEntity")?;
+        let entity = Statement::Create(CreateCommand::Entity(request.into_inner().name.into()));
+        Ok(self
+            .write(vec![entity], DEFAULT_ENTITY, key, false)
+            .await?
+            .map(|_| pb::CreateEntityResponse { success: true }))
     }
 
     async fn list_entities(
@@ -172,6 +268,7 @@ impl DblEntry for DblEntryService {
         &self,
         request: Request<pb::CreateAccountRequest>,
     ) -> Result<Response<pb::CreateAccountResponse>, Status> {
+        let key = retry_key(&request, "CreateAccount")?;
         let req = request.into_inner();
         validate_identifier(&req.id, "account ID")?;
         validate_identifier(&req.account_type, "account type")?;
@@ -180,8 +277,10 @@ impl DblEntry for DblEntryService {
             req.id,
             req.account_type.to_uppercase()
         );
-        self.execute_fql_with_entity(&fql, &req.entity_id).await?;
-        Ok(Response::new(pb::CreateAccountResponse { success: true }))
+        Ok(self
+            .write_fql(&fql, &req.entity_id, key)
+            .await?
+            .map(|_| pb::CreateAccountResponse { success: true }))
     }
 
     async fn list_accounts(
@@ -304,28 +403,35 @@ impl DblEntry for DblEntryService {
         &self,
         request: Request<pb::CreateRateRequest>,
     ) -> Result<Response<pb::CreateRateResponse>, Status> {
+        let key = retry_key(&request, "CreateRate")?;
         let req = request.into_inner();
         validate_identifier(&req.id, "rate ID")?;
         let fql = format!("CREATE RATE {}", req.id);
-        self.execute_fql_with_entity(&fql, &req.entity_id).await?;
-        Ok(Response::new(pb::CreateRateResponse { success: true }))
+        Ok(self
+            .write_fql(&fql, &req.entity_id, key)
+            .await?
+            .map(|_| pb::CreateRateResponse { success: true }))
     }
 
     async fn set_rate(
         &self,
         request: Request<pb::SetRateRequest>,
     ) -> Result<Response<pb::SetRateResponse>, Status> {
+        let key = retry_key(&request, "SetRate")?;
         let req = request.into_inner();
         validate_identifier(&req.rate_id, "rate ID")?;
         let fql = format!("SET RATE {} {} {}", req.rate_id, req.value, req.date);
-        self.execute_fql_with_entity(&fql, &req.entity_id).await?;
-        Ok(Response::new(pb::SetRateResponse { success: true }))
+        Ok(self
+            .write_fql(&fql, &req.entity_id, key)
+            .await?
+            .map(|_| pb::SetRateResponse { success: true }))
     }
 
     async fn create_journal(
         &self,
         request: Request<pb::CreateJournalRequest>,
     ) -> Result<Response<pb::CreateJournalResponse>, Status> {
+        let key = retry_key(&request, "CreateJournal")?;
         let req = request.into_inner();
         for op in &req.operations {
             validate_identifier(&op.account, "account ID")?;
@@ -363,8 +469,10 @@ impl DblEntry for DblEntryService {
             .collect();
         fql.push_str(&format!(" {}", ops.join(", ")));
 
-        self.execute_fql_with_entity(&fql, &req.entity_id).await?;
-        Ok(Response::new(pb::CreateJournalResponse { success: true }))
+        Ok(self
+            .write_fql(&fql, &req.entity_id, key)
+            .await?
+            .map(|_| pb::CreateJournalResponse { success: true }))
     }
 
     async fn health(

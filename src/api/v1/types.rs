@@ -121,14 +121,14 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct BatchFqlRequest {
     pub statements: Vec<BatchStatementEntry>,
     #[serde(default = "default_true")]
     pub transaction: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct BatchStatementEntry {
     pub id: String,
     pub fql: String,
@@ -145,6 +145,8 @@ pub struct BatchFqlResponse {
 
 #[derive(Serialize)]
 pub struct BatchResultEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
     pub id: String,
     pub success: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
