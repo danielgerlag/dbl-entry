@@ -91,6 +91,11 @@ docker run -p 3000:3000 dblentry
 
 ### Configuration
 
+With no configuration file, the server uses memory and loses its data on exit.
+For persistent storage, select `sqlite` or `postgres`. An explicitly supplied
+`--config` file must exist. Unreadable or malformed files, unknown top-level
+or storage keys, and unrecognized backend names stop startup.
+
 Copy `dblentry.toml.example` to `dblentry.toml` and customize:
 
 ```toml
