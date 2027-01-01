@@ -230,6 +230,29 @@ impl StatementExecutor {
         context: &mut ExecutionContext,
         statements: &[Statement],
     ) -> Result<Vec<ExecutionResult>, EvaluationError> {
+        self.transaction(context, statements, |_, ctx| {
+            self.run_statements(ctx, statements)
+        })
+    }
+
+    pub(crate) fn run_statements(
+        &self,
+        context: &mut ExecutionContext,
+        statements: &[Statement],
+    ) -> Result<Vec<ExecutionResult>, EvaluationError> {
+        statements
+            .iter()
+            .map(|statement| self.execute_statement(context, statement))
+            .collect()
+    }
+
+    /// Include any request receipt in the same commit as the script.
+    pub(crate) fn transaction<T>(
+        &self,
+        context: &mut ExecutionContext,
+        statements: &[Statement],
+        run: impl FnOnce(&dyn StorageBackend, &mut ExecutionContext) -> Result<T, EvaluationError>,
+    ) -> Result<T, EvaluationError> {
         if context.transaction_id.is_some() {
             return Err(EvaluationError::General(
                 "script requires a fresh transaction".into(),
@@ -255,10 +278,7 @@ impl StatementExecutor {
         }
         self.storage
             .prepare_script(&writers.into_iter().collect::<Vec<_>>())?;
-        let mut results = Vec::with_capacity(statements.len());
-        for statement in statements {
-            results.push(self.execute_statement(&mut script.context, statement)?);
-        }
+        let results = run(self.storage.as_ref(), &mut script.context)?;
         if script.context.transaction_id.is_some() {
             return Err(EvaluationError::General(
                 "BEGIN requires COMMIT or ROLLBACK".into(),

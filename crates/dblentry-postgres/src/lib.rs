@@ -1,3 +1,4 @@
+mod receipts;
 use dblentry_core::decimal::SplitRatio;
 use dblentry_core::decimal::{add_amount, decimal_value};
 mod pool;
@@ -65,6 +66,14 @@ impl PostgresStorage {
         client
             .batch_execute(
                 "
+            CREATE TABLE IF NOT EXISTS dblentry_receipts (
+                request_key TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                response TEXT,
+                expires_at BIGINT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS dblentry_receipts_expiry ON dblentry_receipts(expires_at);
+
             CREATE TABLE IF NOT EXISTS entities (
                 id TEXT PRIMARY KEY
             );
@@ -266,6 +275,10 @@ impl StorageBackend for PostgresStorage {
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         }
         Ok(())
+    }
+
+    fn request_log(&self) -> Option<&dyn dblentry_core::receipts::RequestLog> {
+        Some(self)
     }
 
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {

@@ -1,7 +1,16 @@
+use crate::{
+    ast::Statement,
+    auth::CallerScope,
+    evaluator::EvaluationError,
+    statement_executor::{ExecutionContext, ExecutionResult, StatementExecutor},
+};
+use dblentry_core::receipts::Claim;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
 
 /// Sentinel value used to mark an in-flight request (TOCTOU prevention).
 const PENDING_STATUS: u16 = 0;
@@ -40,10 +49,10 @@ impl IdempotencyStore {
     pub fn check_or_claim(&self, key: &str) -> IdempotencyCheck {
         let mut entries = self.entries.write().unwrap();
         if let Some(entry) = entries.get(key) {
+            if entry.status_code == PENDING_STATUS {
+                return IdempotencyCheck::InFlight;
+            }
             if entry.created_at.elapsed() < self.ttl {
-                if entry.status_code == PENDING_STATUS {
-                    return IdempotencyCheck::InFlight;
-                }
                 return IdempotencyCheck::Cached(entry.response.clone(), entry.status_code);
             }
             // Expired — fall through and reclaim
@@ -85,13 +94,158 @@ impl IdempotencyStore {
 
     pub fn cleanup_expired(&self) {
         let mut entries = self.entries.write().unwrap();
-        entries.retain(|_, entry| entry.created_at.elapsed() < self.ttl);
+        entries.retain(|_, entry| {
+            entry.status_code == PENDING_STATUS || entry.created_at.elapsed() < self.ttl
+        });
+    }
+}
+
+pub(crate) enum Outcome {
+    New(Value),
+    Replay(Value),
+    Conflict,
+    Busy,
+}
+
+pub(crate) struct RequestKey {
+    id: String,
+    fingerprint: String,
+}
+
+impl RequestKey {
+    pub fn new(scope: &CallerScope, key: &str, body: &str, structured: bool) -> Self {
+        let id = Sha256::new()
+            .chain_update(scope.0)
+            .chain_update(key)
+            .finalize();
+        let fingerprint = Sha256::new()
+            .chain_update([structured as u8])
+            .chain_update(body)
+            .finalize();
+        Self {
+            id: format!("{id:x}"),
+            fingerprint: format!("{fingerprint:x}"),
+        }
+    }
+}
+
+// Keep the guard on the blocking worker. Even if the HTTP client disconnects,
+// an active operation keeps its reservation until commit or rollback.
+struct Pending<'a> {
+    store: &'a IdempotencyStore,
+    key: &'a str,
+    completed: bool,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.store.entries.write().unwrap().remove(self.key);
+        }
+    }
+}
+
+impl IdempotencyStore {
+    pub(crate) fn execute(
+        &self,
+        exec: &StatementExecutor,
+        context: &mut ExecutionContext,
+        statements: &[Statement],
+        key: &RequestKey,
+        render: impl FnOnce(&[ExecutionResult]) -> Result<Value, EvaluationError>,
+    ) -> Result<Outcome, EvaluationError> {
+        match self.check_or_claim(&key.id) {
+            IdempotencyCheck::Cached(mut value, _) => {
+                return Ok(if value["fingerprint"] == key.fingerprint {
+                    Outcome::Replay(value["body"].take())
+                } else {
+                    Outcome::Conflict
+                })
+            }
+            IdempotencyCheck::InFlight => return Ok(Outcome::Busy),
+            IdempotencyCheck::Proceed => {}
+        }
+        let mut pending = Pending {
+            store: self,
+            key: &key.id,
+            completed: false,
+        };
+        let mut durable = false;
+        let outcome = exec.transaction(context, statements, |storage, ctx| {
+            let log = storage.request_log();
+            durable = log.is_some();
+            if let Some(log) = log {
+                match log.claim(
+                    &key.id,
+                    &key.fingerprint,
+                    OffsetDateTime::now_utc().unix_timestamp(),
+                )? {
+                    Claim::Replay(body) => {
+                        return serde_json::from_str(&body)
+                            .map(Outcome::Replay)
+                            .map_err(|_| {
+                                EvaluationError::General(
+                                    "Invalid stored idempotency receipt".into(),
+                                )
+                            })
+                    }
+                    Claim::Conflict => return Ok(Outcome::Conflict),
+                    Claim::Busy => return Ok(Outcome::Busy),
+                    Claim::New => {}
+                }
+            }
+            let results = exec.run_statements(ctx, statements)?;
+            let value = render(&results)?;
+            if let Some(log) = log {
+                let expires = OffsetDateTime::now_utc()
+                    .unix_timestamp()
+                    .saturating_add(self.ttl.as_secs().try_into().unwrap_or(i64::MAX));
+                log.complete(&key.id, &value.to_string(), expires)?;
+            }
+            Ok(Outcome::New(value))
+        })?;
+        // SQL stores remain authoritative across replicas and restarts.
+        if !durable {
+            if let Outcome::New(body) = &outcome {
+                self.set(
+                    key.id.clone(),
+                    serde_json::json!({"fingerprint":key.fingerprint,"body":body}),
+                    200,
+                );
+                pending.completed = true;
+            }
+        }
+        Ok(outcome)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_preserves_in_flight_keys_until_worker_finishes() {
+        let store = IdempotencyStore::new(0);
+        assert!(matches!(
+            store.check_or_claim("key"),
+            IdempotencyCheck::Proceed
+        ));
+        let pending = Pending {
+            store: &store,
+            key: "key",
+            completed: false,
+        };
+        store.cleanup_expired();
+        assert!(matches!(
+            store.check_or_claim("key"),
+            IdempotencyCheck::InFlight
+        ));
+        drop(pending);
+        assert!(matches!(
+            store.check_or_claim("key"),
+            IdempotencyCheck::Proceed
+        ));
+    }
 
     #[test]
     fn test_store_and_retrieve() {

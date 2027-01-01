@@ -63,6 +63,11 @@ pub trait StorageBackend: Send + Sync {
         Ok(())
     }
 
+    /// Durable stores can enlist a response in the current transaction.
+    fn request_log(&self) -> Option<&dyn crate::receipts::RequestLog> {
+        None
+    }
+
     // Entity management
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError>;
     fn list_entities(&self) -> Vec<Arc<str>>;

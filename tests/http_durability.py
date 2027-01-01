@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -21,7 +22,7 @@ WORKERS = 8
 
 
 @contextlib.contextmanager
-def server(binary, backend, directory):
+def server(binary, backend, directory, auth=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -33,6 +34,11 @@ def server(binary, backend, directory):
             f'sqlite_path={json.dumps(str(directory / "test.db"))}\n'
             f'postgres_url={json.dumps(os.environ["DBLENTRY_TEST_POSTGRES_URL"])}\n'
         )
+        if auth:
+            with config.open("a") as f:
+                f.write("[auth]\nenabled=true\n")
+                for credential in ("one", "two"):
+                    f.write(f'[[auth.api_keys]]\nname="shared"\nrole="admin"\nkey="{credential}"\n')
         proc = subprocess.Popen(
             [binary, "--config", config, "--log-level", "error"],
             env={**os.environ, "TOKIO_WORKER_THREADS": "1"},
@@ -89,6 +95,87 @@ def exercise(port, entity):
     request(port, use + POST)
 
 
+def keyed(port, key, script, structured=True, credential=None):
+    headers = {"Content-Type": "text/plain", "Idempotency-Key": key}
+    if credential:
+        headers["X-API-Key"] = credential
+    if structured:
+        headers["Accept"] = "application/json"
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=15)) as conn:
+        conn.request("POST", "/api/v1/fql", script, headers)
+        response = conn.getresponse()
+        data = json.load(response)
+        if response.getheader("Idempotency-Key") != key:
+            raise AssertionError("missing echoed key")
+        return response.status, data
+
+
+def verify_retries(args, backend, directory, port, entity):
+    # Two separate processes must agree on one winner, even after a restart.
+    use = f"USE ENTITY '{entity}';"
+    script = use + POST + "GET balance(@bank, 2024-12-31) AS bank;"
+    key = entity + "-deposit"
+    receipt = directory / (backend + "-receipt.json")
+    text_key = entity + "-text"
+    if args.phase == "write":
+        status, data = keyed(port, key, use + FAILED_BATCH)
+        if status != 500 or data["error"]["code"] != "ACCOUNT_NOT_FOUND":
+            raise AssertionError((status, data))
+        if backend == "sqlite":
+            # Force a failure between the journal insert and outer COMMIT.
+            with contextlib.closing(sqlite3.connect(directory / "test.db")) as db:
+                db.execute("CREATE TRIGGER fail_receipt BEFORE UPDATE OF response ON dblentry_receipts "
+                           "BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END")
+                try:
+                    if keyed(port, key, script)[0] != 500:
+                        raise AssertionError("acknowledged a write without its receipt")
+                finally:
+                    db.execute("DROP TRIGGER fail_receipt")
+        with server(args.binary, backend, directory) as second:
+            start = Barrier(2, timeout=10)
+
+            def race(target):
+                start.wait()
+                return keyed(target, key, script)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                replies = sorted(pool.map(race, [port, second]), key=lambda reply: reply[0])
+            if [r[0] for r in replies] != [200, 208] or replies[0][1] != replies[1][1]:
+                raise AssertionError(replies)
+            receipt.write_text(json.dumps(replies[0][1]))
+        status, _ = keyed(port, text_key, use + POST, structured=False)
+        if status != 200:
+            raise AssertionError(status)
+
+    # The first response contains a now-outdated balance. A new query or
+    # a duplicate posting cannot reproduce it.
+    status, data = keyed(port, key, script)
+    if status != 208 or data != json.loads(receipt.read_text()):
+        raise AssertionError((status, data))
+    if keyed(port, key, use + POST)[0] != 409:
+        raise AssertionError("different body reused a completed key")
+    if keyed(port, text_key, use + POST)[0] != 409:
+        raise AssertionError("reused key with different response format")
+    if keyed(port, text_key, use + POST, structured=False)[0] != 208:
+        raise AssertionError("text response was not replayed")
+
+
+def check_callers(binary, directory, backend, key):
+    with server(binary, backend, directory, auth=True) as port:
+        for caller in ("one", "two"):
+            if keyed(port, key, "INVALID COMMAND;", credential=caller)[0] != 400:
+                raise AssertionError("bad syntax was accepted")
+            if keyed(port, key, FAILED_BATCH, credential=caller)[0] != 500:
+                raise AssertionError("failed script was accepted")
+            query = "GET 1 AS result;"
+            for expected in (200, 208):
+                actual, data = keyed(port, key, query, credential=caller)
+                if actual != expected:
+                    raise AssertionError((backend, caller, expected, actual, data))
+            if keyed(port, key, "GET 2 AS result;", credential=caller)[0] != 409:
+                raise AssertionError("reused key with another request")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=["write", "verify"])
@@ -101,13 +188,17 @@ def main():
         directory.mkdir(parents=True, exist_ok=True)
         marker.write_text("restart" + uuid.uuid4().hex)
     entity = marker.read_text()
+    if args.phase == "write":
+        for backend in ("memory", "sqlite", "postgres"):
+            check_callers(args.binary, directory, backend, entity + "-deposit")
     for backend in ("sqlite", "postgres"):
         with server(args.binary, backend, directory) as port:
             if args.phase == "write":
                 exercise(port, entity)
+            verify_retries(args, backend, directory, port, entity)
             result = request(port, f"USE ENTITY '{entity}'; GET balance(@bank, 2024-12-31) AS bank;")
             balance = Decimal(result["results"][0]["value"]["value"])
-            expected = Decimal("10.01") * (2 + WORKERS // 2)
+            expected = Decimal("10.01") * (4 + WORKERS // 2)
             if balance != expected:
                 raise AssertionError(f"{backend} {args.phase}: {balance} != {expected}")
             print(backend, args.phase, balance)

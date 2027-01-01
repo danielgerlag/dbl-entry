@@ -208,12 +208,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth_config = Arc::new(config.auth.clone());
 
     let idempotency_store = Arc::new(IdempotencyStore::new(86400));
+    let receipt_storage = storage.clone();
     let idem_clone = idempotency_store.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             interval.tick().await;
             idem_clone.cleanup_expired();
+            let storage = receipt_storage.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                if let Some(log) = storage.request_log() {
+                    if let Err(error) = log.purge(time::OffsetDateTime::now_utc().unix_timestamp())
+                    {
+                        tracing::warn!(%error, "Failed to purge expired idempotency receipts");
+                    }
+                }
+            })
+            .await
+            {
+                tracing::warn!(%error, "Receipt cleanup worker failed");
+            }
         }
     });
 

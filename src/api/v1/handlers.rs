@@ -10,11 +10,12 @@ use metrics::{counter, histogram};
 
 use crate::{
     api::{TextFqlMetadata, TextFqlResponse},
+    auth::CallerScope,
     display::format_execution_result,
-    evaluator::QueryVariables,
-    idempotency::{IdempotencyCheck, IdempotencyStore},
+    evaluator::{EvaluationError, QueryVariables},
+    idempotency::{IdempotencyStore, Outcome, RequestKey},
     lexer,
-    statement_executor::{ExecutionContext, StatementExecutor},
+    statement_executor::{ExecutionContext, ExecutionResult, StatementExecutor},
 };
 
 use super::mappers;
@@ -31,165 +32,163 @@ fn wants_json(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-fn set_idempotency_header(response: &mut axum::response::Response, key: &str) {
-    if let Ok(val) = key.parse() {
-        response.headers_mut().insert("Idempotency-Key", val);
+fn render(
+    results: &[ExecutionResult],
+    structured: bool,
+) -> Result<serde_json::Value, EvaluationError> {
+    if structured {
+        serde_json::to_value(mappers::map_execution_results(results))
+    } else {
+        serde_json::to_value(TextFqlResponse {
+            success: true,
+            results: results
+                .iter()
+                .map(format_execution_result)
+                .filter(|s| !s.trim().is_empty())
+                .collect(),
+            error: None,
+            metadata: TextFqlMetadata {
+                statements_executed: results.len(),
+                journals_created: results.iter().map(|r| r.journals_created).sum(),
+            },
+        })
     }
+    .map_err(|e| EvaluationError::General(e.to_string()))
+}
+
+fn text_error(error: String) -> axum::response::Response {
+    Json(TextFqlResponse {
+        success: false,
+        results: vec![],
+        error: Some(error),
+        metadata: TextFqlMetadata {
+            statements_executed: 0,
+            journals_created: 0,
+        },
+    })
+    .into_response()
 }
 
 pub async fn fql_handler_v1(
     State(exec): State<Arc<StatementExecutor>>,
     Extension(idempotency): Extension<Arc<IdempotencyStore>>,
+    Extension(scope): Extension<CallerScope>,
     headers: HeaderMap,
     query: String,
 ) -> impl IntoResponse {
     counter!("fql_requests_total", 1);
     let start = std::time::Instant::now();
-
-    let idempotency_key = headers
-        .get("Idempotency-Key")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
-    if let Some(ref key) = idempotency_key {
-        match idempotency.check_or_claim(key) {
-            IdempotencyCheck::Cached(cached_value, _) => {
-                let mut response = (
-                    StatusCode::from_u16(208).unwrap_or(StatusCode::OK),
-                    Json(cached_value),
-                )
-                    .into_response();
-                set_idempotency_header(&mut response, key);
-                return response;
-            }
-            IdempotencyCheck::InFlight => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "success": false,
-                        "error": "Request with this idempotency key is already in progress"
-                    })),
-                )
-                    .into_response();
-            }
-            IdempotencyCheck::Proceed => { /* continue execution */ }
+    let structured = wants_json(&headers);
+    let mut keys = headers.get_all("Idempotency-Key").iter();
+    let header = keys.next();
+    let request_key = if let Some(value) = header {
+        let Some(key) = value
+            .to_str()
+            .ok()
+            .filter(|k| !k.trim().is_empty() && keys.next().is_none())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": "Expected one non-empty Idempotency-Key"
+                })),
+            )
+                .into_response();
+        };
+        Some(RequestKey::new(&scope, key, &query, structured))
+    } else {
+        None
+    };
+    let respond = |status, mut response: axum::response::Response| {
+        *response.status_mut() = status;
+        if let Some(key) = header {
+            response
+                .headers_mut()
+                .insert("Idempotency-Key", key.clone());
         }
-    }
+        histogram!(
+            "fql_request_duration_seconds",
+            start.elapsed().as_secs_f64()
+        );
+        response
+    };
 
     let statements = match lexer::parse(&query) {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!("FQL parse error: {}", e);
             counter!("fql_errors_total", 1, "type" => "parse");
-            let duration = start.elapsed();
-            histogram!("fql_request_duration_seconds", duration.as_secs_f64());
-
-            if wants_json(&headers) {
-                let resp = mappers::error_response(mappers::map_parse_error(&format!("{}", e)));
-                let json_value = serde_json::to_value(&resp).unwrap();
-                if let Some(ref key) = idempotency_key {
-                    idempotency.set(key.clone(), json_value.clone(), 400);
-                }
-                let mut response = (StatusCode::BAD_REQUEST, Json(json_value)).into_response();
-                if let Some(ref key) = idempotency_key {
-                    set_idempotency_header(&mut response, key);
-                }
-                return response;
-            } else {
-                let resp = TextFqlResponse {
-                    success: false,
-                    results: vec![],
-                    error: Some(format!("Parse error: {}", e)),
-                    metadata: TextFqlMetadata {
-                        statements_executed: 0,
-                        journals_created: 0,
-                    },
-                };
-                return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
-            }
+            return respond(
+                StatusCode::BAD_REQUEST,
+                if structured {
+                    Json(mappers::error_response(mappers::map_parse_error(
+                        &e.to_string(),
+                    )))
+                    .into_response()
+                } else {
+                    text_error(format!("Parse error: {e}"))
+                },
+            );
         }
     };
 
-    let eff_date = time::OffsetDateTime::now_utc().date();
-    let mut context = ExecutionContext::new(eff_date, QueryVariables::new());
-
-    match exec.execute_script_async(&mut context, statements).await {
-        Ok(script_results) => {
-            let duration = start.elapsed();
-            histogram!("fql_request_duration_seconds", duration.as_secs_f64());
-
-            let total_journals: usize = script_results.iter().map(|r| r.journals_created).sum();
-            counter!("fql_statements_total", script_results.len() as u64);
-            counter!("fql_journals_created_total", total_journals as u64);
-
-            tracing::debug!(
-                statements = script_results.len(),
-                journals = total_journals,
-                duration_ms = duration.as_millis() as u64,
-                "FQL query executed"
+    let result = tokio::task::spawn_blocking(move || {
+        let mut context = ExecutionContext::new(
+            time::OffsetDateTime::now_utc().date(),
+            QueryVariables::new(),
+        );
+        let mut counts = (0, 0);
+        let mut serialize = |results: &[ExecutionResult]| {
+            counts = (
+                results.len(),
+                results.iter().map(|r| r.journals_created).sum::<usize>(),
             );
-
-            if wants_json(&headers) {
-                let resp = mappers::map_execution_results(&script_results);
-                let json_value = serde_json::to_value(&resp).unwrap();
-                if let Some(ref key) = idempotency_key {
-                    idempotency.set(key.clone(), json_value.clone(), 200);
-                }
-                let mut response = (StatusCode::OK, Json(json_value)).into_response();
-                if let Some(ref key) = idempotency_key {
-                    set_idempotency_header(&mut response, key);
-                }
-                response
+            render(results, structured)
+        };
+        let outcome = if let Some(key) = request_key {
+            idempotency.execute(&exec, &mut context, &statements, &key, serialize)?
+        } else {
+            Outcome::New(serialize(&exec.execute_script(&mut context, &statements)?)?)
+        };
+        if matches!(outcome, Outcome::New(_)) {
+            counter!("fql_statements_total", counts.0 as u64);
+            counter!("fql_journals_created_total", counts.1 as u64);
+        }
+        Ok(outcome)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "Script worker failed");
+        Err(EvaluationError::General("Script worker failed".into()))
+    });
+    match result {
+        Ok(Outcome::New(body)) => respond(StatusCode::OK, Json(body).into_response()),
+        Ok(Outcome::Replay(body)) => {
+            respond(StatusCode::ALREADY_REPORTED, Json(body).into_response())
+        }
+        Ok(other) => {
+            let message = if matches!(other, Outcome::Busy) {
+                "Request with this idempotency key is already in progress"
             } else {
-                let mut results = Vec::new();
-                for result in &script_results {
-                    let result_str = format_execution_result(result);
-                    if !result_str.trim().is_empty() {
-                        results.push(result_str);
-                    }
-                }
-                let resp = TextFqlResponse {
-                    success: true,
-                    results,
-                    error: None,
-                    metadata: TextFqlMetadata {
-                        statements_executed: script_results.len(),
-                        journals_created: total_journals,
-                    },
-                };
-                (StatusCode::OK, Json(resp)).into_response()
-            }
+                "Idempotency key already used with a different request"
+            };
+            respond(
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"success":false,"error":message})).into_response(),
+            )
         }
         Err(e) => {
             tracing::error!("FQL execution error: {}", e);
             counter!("fql_errors_total", 1, "type" => "execution");
-            let duration = start.elapsed();
-            histogram!("fql_request_duration_seconds", duration.as_secs_f64());
-
-            if wants_json(&headers) {
-                let resp = mappers::error_response(mappers::map_evaluation_error(&e));
-                let json_value = serde_json::to_value(&resp).unwrap();
-                if let Some(ref key) = idempotency_key {
-                    idempotency.set(key.clone(), json_value.clone(), 500);
-                }
-                let mut response =
-                    (StatusCode::INTERNAL_SERVER_ERROR, Json(json_value)).into_response();
-                if let Some(ref key) = idempotency_key {
-                    set_idempotency_header(&mut response, key);
-                }
-                response
-            } else {
-                let resp = TextFqlResponse {
-                    success: false,
-                    results: vec![],
-                    error: Some(format!("{}", e)),
-                    metadata: TextFqlMetadata {
-                        statements_executed: 0,
-                        journals_created: 0,
-                    },
-                };
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(resp)).into_response()
-            }
+            respond(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                if structured {
+                    Json(mappers::error_response(mappers::map_evaluation_error(&e))).into_response()
+                } else {
+                    text_error(e.to_string())
+                },
+            )
         }
     }
 }

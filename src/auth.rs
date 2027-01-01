@@ -5,6 +5,7 @@ use axum::{
     Extension, Json,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::config::AuthConfig;
@@ -15,6 +16,10 @@ pub struct CallerIdentity {
     pub name: String,
     pub role: String,
 }
+
+/// Namespace retries by authenticated credential, even for duplicate display names.
+#[derive(Clone)]
+pub struct CallerScope(pub [u8; 32]);
 
 #[derive(Serialize)]
 struct AuthError {
@@ -28,6 +33,7 @@ pub async fn auth_middleware<B>(
     next: Next<B>,
 ) -> Response {
     if !config.enabled {
+        req.extensions_mut().insert(CallerScope([0; 32]));
         req.extensions_mut().insert(CallerIdentity {
             name: "anonymous".to_string(),
             role: "admin".to_string(),
@@ -51,6 +57,8 @@ pub async fn auth_middleware<B>(
             {
                 Some(entry) => {
                     tracing::debug!(caller = %entry.name, role = %entry.role, "Authenticated request");
+                    req.extensions_mut()
+                        .insert(CallerScope(Sha256::digest(entry.key.as_bytes()).into()));
                     req.extensions_mut().insert(CallerIdentity {
                         name: entry.name.clone(),
                         role: entry.role.clone(),
