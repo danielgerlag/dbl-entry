@@ -169,6 +169,23 @@ pub(super) fn selected_lots(
     Ok(lots)
 }
 
+pub(super) fn mark_change(
+    conn: &Connection,
+    entity: &str,
+    account: &str,
+    date: Option<Date>,
+) -> Result<(), StorageError> {
+    if let Some(day) = date {
+        conn.execute(
+            "UPDATE accounts SET last_lot_change=?3 WHERE entity_id=?1 AND id=?2
+             AND (last_lot_change IS NULL OR last_lot_change < ?3)",
+            params![entity, account, date_to_str(day)],
+        )
+        .map_err(db_error)?;
+    }
+    Ok(())
+}
+
 pub(super) fn remember(conn: &Connection, id: i64, date: Option<Date>) -> Result<(), StorageError> {
     if let Some(day) = date {
         conn.execute(
@@ -209,6 +226,9 @@ pub(super) fn deplete_selected(
         }
         Ok(tags)
     })?;
+    if !sale.changes.is_empty() {
+        mark_change(conn, entity_id, account_id, date)?;
+    }
     for change in sale.changes {
         let (id, holding) = (change.id, change.remaining);
         remember(conn, id, date)?;

@@ -240,6 +240,22 @@ impl SqliteStorage {
             tx.execute_batch("ALTER TABLE lots ADD COLUMN remaining_cost TEXT")
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         }
+        // Recover the latest change once on upgrade. Subsequent purchases
+        // read the date with the existing account primary-key lookup.
+        let has_change_date: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='last_lot_change')", [], |r| r.get(0))
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        if !has_change_date {
+            tx.execute_batch(
+                "ALTER TABLE accounts ADD COLUMN last_lot_change TEXT;
+                UPDATE accounts SET last_lot_change=history.latest
+                FROM (SELECT l.entity_id, l.account_id, MAX(h.changed_on) AS latest
+                      FROM lot_history h JOIN lots l ON l.id=h.lot_id
+                      GROUP BY l.entity_id, l.account_id) AS history
+                WHERE accounts.entity_id=history.entity_id AND accounts.id=history.account_id;",
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        }
         // No type information survives in legacy rows. Keep their literal
         // values (even numeric-looking strings) and default their type to text.
         for table in [
@@ -467,11 +483,11 @@ impl StorageBackend for SqliteStorage {
         for entry in &command.ledger_entries {
             let account_id = entry.account_id();
             // Get account type for sign convention
-            let (acct_type_str,unit_rate_id): (String, Option<String>) = conn
+            let (acct_type_str, unit_rate_id, last_change): (String, Option<String>, Option<String>) = conn
                 .query_row(
-                    "SELECT account_type, unit_rate_id FROM accounts WHERE entity_id = ?1 AND id = ?2",
+                    "SELECT account_type, unit_rate_id, last_lot_change FROM accounts WHERE entity_id = ?1 AND id = ?2",
                     params![entity_id, account_id.as_ref()],
-                    |row| Ok((row.get(0)?,row.get(1)?)),
+                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
                 )
                 .map_err(|e| match e {
                     rusqlite::Error::QueryReturnedNoRows => {
@@ -509,15 +525,10 @@ impl StorageBackend for SqliteStorage {
                     cost: amount,
                     price: cost_per_unit,
                 }) => {
-                    let later: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM lots l JOIN lot_history h ON h.lot_id=l.id
-                          WHERE l.entity_id=?1 AND l.account_id=?2 AND h.changed_on > ?3)",
-                            params![entity_id, account_id.as_ref(), date_str],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                    if later {
+                    if last_change
+                        .as_deref()
+                        .is_some_and(|day| day > date_str.as_str())
+                    {
                         return Err(StorageError::Other(
                             "Cannot backdate a purchase across a later lot change".into(),
                         ));
@@ -1110,6 +1121,9 @@ impl StorageBackend for SqliteStorage {
             .savepoint()
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let lots = inventory::selected_lots(&tx, entity_id, account_id, date, &filters)?;
+        if !lots.is_empty() {
+            inventory::mark_change(&tx, entity_id, account_id, date)?;
+        }
         for (id, holding, price) in lots {
             // Materialize legacy basis before rounding the new unit price.
             let cost = holding.total(price)?;

@@ -160,6 +160,17 @@ backend_test!(
     }
 );
 
+fn check_upgraded_history(exec: &StatementExecutor, ctx: &mut ExecutionContext) {
+    history(exec, ctx);
+    // The last change was the May credit. The August purchase is not a mutation.
+    let earlier = lexer::parse(&EARLY.replace("02-01", "04-30")).unwrap();
+    let error = exec.execute_script(ctx, &earlier).unwrap_err();
+    assert!(error.to_string().contains("backdate"), "{error}");
+    run_batch(exec, ctx, &EARLY.replace("02-01", "05-01"));
+}
+
+const DROP_CHANGE_DATE: &str = "ALTER TABLE accounts DROP COLUMN last_lot_change;";
+
 #[test]
 fn sqlite_history_survives_reopen() {
     let path = std::env::temp_dir().join(format!("history-{}.db", uuid::Uuid::new_v4()));
@@ -168,9 +179,13 @@ fn sqlite_history_survives_reopen() {
         let (exec, mut ctx) = setup_sqlite_at(db);
         post(&exec, &mut ctx);
     }
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(DROP_CHANGE_DATE)
+        .unwrap();
     {
         let (exec, mut ctx) = setup_sqlite_at(db);
-        history(&exec, &mut ctx);
+        check_upgraded_history(&exec, &mut ctx);
     }
     std::fs::remove_file(path).unwrap();
 }
@@ -185,10 +200,14 @@ fn postgres_history_survives_reopen() {
         let (exec, mut ctx) = setup_postgres();
         post(&exec, &mut ctx);
     }
+    postgres::Client::connect(&pg_connection_string(), postgres::NoTls)
+        .unwrap()
+        .batch_execute(DROP_CHANGE_DATE)
+        .unwrap();
     let (exec, mut ctx) = setup_with_storage(Arc::new(
         dblentry_postgres::PostgresStorage::new(&pg_connection_string()).unwrap(),
     ));
-    history(&exec, &mut ctx);
+    check_upgraded_history(&exec, &mut ctx);
 }
 
 backend_test!(
