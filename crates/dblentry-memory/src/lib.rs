@@ -146,7 +146,10 @@ impl StorageBackend for InMemoryStorage {
         let entity = entities
             .get_mut(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
-        entity.rates.insert(rate.id.clone(), RateStore::new());
+        entity
+            .rates
+            .entry(rate.id.clone())
+            .or_insert_with(RateStore::new);
         Ok(())
     }
 

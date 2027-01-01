@@ -184,24 +184,32 @@ impl ScalarFunction for IncomeStatement {
             _ => return Err(EvaluationError::InvalidArgument("to_date".to_string())),
         };
 
+        if to < from {
+            return Err(EvaluationError::InvalidArgument(
+                "income statement end precedes start".into(),
+            ));
+        }
         let accounts = self.storage.try_list_accounts(context.get_entity_id())?;
-        let mut total_income = Decimal::ZERO;
-        let mut total_expenses = Decimal::ZERO;
+        let mut net = dblentry_core::decimal::ExactSum::default();
         let mut items = Vec::new();
 
         for (account_id, account_type) in &accounts {
             match account_type {
                 AccountType::Income | AccountType::Expense => {
-                    let bal_from = self.storage.get_balance(
-                        context.get_entity_id(),
-                        account_id,
-                        from,
-                        None,
-                    )?;
+                    // Balances include postings on the requested date.
+                    let opening = match from.previous_day() {
+                        Some(day) => self.storage.get_balance(
+                            context.get_entity_id(),
+                            account_id,
+                            day,
+                            None,
+                        )?,
+                        None => Decimal::ZERO,
+                    };
                     let bal_to =
                         self.storage
                             .get_balance(context.get_entity_id(), account_id, to, None)?;
-                    let change = bal_to - bal_from;
+                    let change = add_amount(bal_to, -opening)?;
                     if change != Decimal::ZERO {
                         items.push(TrialBalanceItem {
                             account_id: account_id.clone(),
@@ -209,8 +217,8 @@ impl ScalarFunction for IncomeStatement {
                             balance: change,
                         });
                         match account_type {
-                            AccountType::Income => total_income += change,
-                            AccountType::Expense => total_expenses += change,
+                            AccountType::Income => net.push(change),
+                            AccountType::Expense => net.push(-change),
                             _ => {}
                         }
                     }
@@ -223,7 +231,7 @@ impl ScalarFunction for IncomeStatement {
         items.push(TrialBalanceItem {
             account_id: "NET_INCOME".into(),
             account_type: AccountType::Income,
-            balance: total_income - total_expenses,
+            balance: net.finish()?,
         });
 
         Ok(DataValue::TrialBalance(items))

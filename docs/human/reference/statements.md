@@ -271,8 +271,8 @@ DISTRIBUTE amount
 
 **Behavior:**
 
-- **Even split** (default): Each period gets `amount / num_periods`, last period absorbs rounding remainder
-- **PRORATE**: Each period gets `amount × days_in_period / total_days`, remainder to last period
+The default schedule weights periods equally. `PRORATE` weights them by the number of days covered, including both endpoints. Each posting brings the cumulative amount to its share of the total, rounded to cents with ties to even and capped at the budget. The last posting brings the sum to the exact requested amount. Small amounts can produce zero-value periods.
+
 - **Journal dates**: Last day of each period, clamped to the end date
 - **Amount must not be zero**; end date must be on or after start date
 

@@ -248,7 +248,7 @@ ACCRUE @account FROM start_date TO end_date
 
 Interest includes balances carried into the period and applies each day’s activity before calculating that day’s interest. Each exact dimension value accrues separately, so a posting under `Acme/West` is counted once even when `Acme` also has a balance. Only nonzero amounts after rounding create journals.
 
-- Without `COMPOUND`: `daily = balance × rate`
+- Without `COMPOUND`, daily interest uses the posted balance times the rate. Accrued interest is excluded until posted.
 - `COMPOUND DAILY`: `daily = balance × rate / 365`
 - `COMPOUND CONTINUOUS`: `daily = balance × rate`
 
@@ -277,8 +277,8 @@ DISTRIBUTE amount
 
 Spreads a fixed amount evenly across time periods, generating one journal per period.
 
-- **Even split**: `amount / num_periods` per journal, remainder to last period
-- **PRORATE**: allocates by day count instead of even split (for partial first/last periods)
+The default schedule weights periods equally. `PRORATE` weights them by the number of days covered, including both endpoints. Each posting brings the cumulative amount to its share of the total, rounded to cents with ties to even and capped at the budget. The last posting brings the sum to the exact requested amount. Small amounts can produce zero-value periods.
+
 - **Journal dates**: last day of each period (clamped to end date)
 - **Dimensions**: optional `FOR` clause attaches dimensions to all generated journals
 
@@ -375,7 +375,7 @@ Each batch is atomic. Within a batch, `BEGIN` starts a block. `COMMIT` keeps its
 | `balance` | `balance(@acct, date [, dim=val])` | Decimal | Account balance at date, optionally filtered by dimension. Hierarchical dimension values use prefix matching. |
 | `statement` | `statement(@acct, from, to [, dim=val])` | Table | Ledger entries for period (date, description, amount, balance) |
 | `trial_balance` | `trial_balance(date)` | Table | All accounts with debit/credit columns |
-| `income_statement` | `income_statement(from, to)` | Table | Income & expense changes for period |
+| `income_statement` | `income_statement(from, to)` | Table | Income and expense changes including both dates |
 | `account_count` | `account_count()` | Integer | Number of accounts in active entity |
 | `fx_rate` | `fx_rate('name', date)` | Decimal | Rate value at date (closest prior date) |
 | `convert` | `convert(amount, 'rate', date)` | Decimal | `amount × fx_rate(rate, date)` |

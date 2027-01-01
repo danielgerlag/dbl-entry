@@ -8,7 +8,7 @@ backend_test!(
         run_batch(exec, ctx, OPEN_BOOKS);
         let partial_distribution = "DISTRIBUTE 1 FROM 2024-01-01 TO 2024-03-31
             PERIOD MONTHLY DESCRIPTION 'bad' DEBIT @bank, CREDIT @equity 0.33;";
-        // Two valid 0.33 journals precede an unbalanced 0.34 journal.
+        // A valid 0.33 journal precedes an unbalanced 0.34 journal.
         for sql in [BAD_DEPOSIT, partial_distribution] {
             let stmts = lexer::parse(sql).unwrap();
             assert!(exec.execute(ctx, &stmts[0]).is_err());

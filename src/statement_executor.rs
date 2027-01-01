@@ -646,8 +646,21 @@ impl StatementExecutor {
                 }
             }
             for (balance, accrued) in positions.values_mut() {
-                *accrued +=
-                    calc_daily_accural_amount(rate, *balance + *accrued, &accrue.compounding);
+                // Simple interest never earns interest within this accrual.
+                let principal = match accrue.compounding {
+                    None => Some(*balance),
+                    Some(_) => balance.checked_add(*accrued),
+                };
+                *accrued = principal
+                    .and_then(|base| base.checked_mul(rate))
+                    .and_then(|interest| match accrue.compounding {
+                        Some(Compounding::Daily) => interest.checked_div(dec!(365)),
+                        _ => Some(interest),
+                    })
+                    .and_then(|interest| accrued.checked_add(interest))
+                    .ok_or_else(|| {
+                        EvaluationError::General("accrual exceeds decimal precision".into())
+                    })?;
             }
 
             dt = match dt.next_day() {
@@ -752,39 +765,22 @@ impl StatementExecutor {
         };
 
         let periods = generate_periods(start_date, end_date, &cmd.period);
-        let num_periods = periods.len();
-
-        let amounts = if cmd.prorate {
-            // Allocate by day count
-            let total_days: i64 = periods
-                .iter()
-                .map(|(s, e)| (*e - *s).whole_days() + 1)
-                .sum();
-            let mut allocated = Decimal::ZERO;
-            let mut period_amounts = Vec::with_capacity(num_periods);
-            for (i, (ps, pe)) in periods.iter().enumerate() {
-                if i == num_periods - 1 {
-                    period_amounts.push(total_amount - allocated);
-                } else {
-                    let days = (*pe - *ps).whole_days() + 1;
-                    let amt = (total_amount * Decimal::from(days) / Decimal::from(total_days))
-                        .round_dp(2);
-                    allocated += amt;
-                    period_amounts.push(amt);
-                }
-            }
-            period_amounts
+        let weight = if cmd.prorate {
+            (end_date - start_date).whole_days() + 1
         } else {
-            // Even split, remainder to last period
-            let per_period = (total_amount / Decimal::from(num_periods as i64)).round_dp(2);
-            let mut period_amounts = vec![per_period; num_periods];
-            let allocated = per_period * Decimal::from((num_periods - 1) as i64);
-            period_amounts[num_periods - 1] = total_amount - allocated;
-            period_amounts
+            periods.len() as i64
         };
-
-        for (i, (_ps, pe)) in periods.iter().enumerate() {
-            let period_amount = amounts[i];
+        let mut allocated = Decimal::ZERO;
+        for (i, (_, pe)) in periods.iter().enumerate() {
+            let elapsed = if cmd.prorate {
+                (*pe - start_date).whole_days() + 1
+            } else {
+                i as i64 + 1
+            };
+            let target =
+                dblentry_core::decimal::distribution_target(total_amount, elapsed, weight)?;
+            let period_amount = add_amount(target, -allocated)?;
+            allocated = target;
             let mut period_eval_ctx = eval_ctx.clone();
             period_eval_ctx.set_effective_date(*pe);
 
@@ -1021,16 +1017,4 @@ fn generate_periods(start: Date, end: Date, period: &Period) -> Vec<(Date, Date)
     }
 
     periods
-}
-
-fn calc_daily_accural_amount(
-    rate: Decimal,
-    pv: Decimal,
-    compounding: &Option<Compounding>,
-) -> Decimal {
-    match compounding {
-        Some(Compounding::Continuous) => pv * rate,
-        Some(Compounding::Daily) => pv * rate / dec!(365),
-        None => pv * rate,
-    }
 }
