@@ -222,8 +222,8 @@ impl StatementExecutor {
 
     /// Open a transaction spanning multiple interactive statements. The
     /// returned handle owns the session until commit, rollback or drop.
-    /// Writes are limited to the initial entity to avoid acquiring another
-    /// entity lock after the shared sequence lock. Use execute_script when
+    /// Writes are limited to the initial entity to preserve a consistent
+    /// entity lock order across sessions. Use execute_script when
     /// multiple write entities must be locked together.
     pub fn begin_transaction<'a>(
         &'a self,

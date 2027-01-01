@@ -169,14 +169,6 @@ impl PostgresStorage {
             CREATE INDEX IF NOT EXISTS idx_pg_rates_lookup
                 ON rates(entity_id, id, date);
 
-            CREATE TABLE IF NOT EXISTS sequence_counter (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                value BIGINT NOT NULL
-            );
-
-            INSERT INTO sequence_counter (id, value) VALUES (1, 0)
-                ON CONFLICT (id) DO NOTHING;
-
             -- Enable ltree extension (for hierarchical dimensions)
             CREATE EXTENSION IF NOT EXISTS ltree;
 
@@ -191,6 +183,25 @@ impl PostgresStorage {
             );
 
             ALTER TABLE lots ADD COLUMN IF NOT EXISTS remaining_cost TEXT;
+
+            -- The ALTER on lots serializes migrations. Initialize only once:
+            -- restarting must never rewind numbers already allocated by nextval.
+            DO $$
+            DECLARE
+                high_water BIGINT;
+            BEGIN
+                IF to_regclass('dblentry_journal_seq') IS NULL THEN
+                    CREATE SEQUENCE dblentry_journal_seq OWNED BY journals.sequence;
+                    SELECT COALESCE(MAX(sequence), 0) INTO high_water FROM journals;
+                    IF to_regclass('sequence_counter') IS NOT NULL THEN
+                        SELECT GREATEST(high_water, COALESCE(MAX(value), 0))
+                          INTO high_water FROM sequence_counter WHERE id=1;
+                    END IF;
+                    IF high_water > 0 THEN
+                        PERFORM setval('dblentry_journal_seq', high_water);
+                    END IF;
+                END IF;
+            END $$;
 
             -- Serialize the one-time upgrade with the preceding ALTER on lots.
             DO $$
@@ -244,17 +255,6 @@ impl PostgresStorage {
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         Ok(())
-    }
-
-    fn next_sequence(client: &mut Client) -> Result<u64, StorageError> {
-        let row = client
-            .query_one(
-                "UPDATE sequence_counter SET value = value + 1 WHERE id = 1 RETURNING value",
-                &[],
-            )
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        let seq: i64 = row.get(0);
-        Ok(seq as u64)
     }
 }
 
@@ -469,7 +469,6 @@ impl StorageBackend for PostgresStorage {
         // Also protect callers who continue a manual transaction after
         // a domain error (for example, a missing account on a later leg).
         let guard = TransactionGuard::begin(self)?;
-        // Use the script lock order before taking the sequence counter.
         // Direct unit journals must serialize with dated sales and splits too.
         if command.ledger_entries.iter().any(|leg| {
             matches!(
@@ -485,8 +484,6 @@ impl StorageBackend for PostgresStorage {
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let jid = Uuid::new_v4().to_string();
-        let seq = Self::next_sequence(&mut client)?;
-        let seq_i64 = seq as i64;
         let date_str = date_to_str(command.date);
         let now = OffsetDateTime::now_utc().to_string();
         let amount_str = command.amount.to_string();
@@ -494,10 +491,9 @@ impl StorageBackend for PostgresStorage {
         client
             .execute(
                 "INSERT INTO journals (id, sequence, date, description, amount, created_at, entity_id)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 VALUES ($1, nextval('dblentry_journal_seq'), $2, $3, $4, $5, $6)",
                 &[
                     &jid,
-                    &seq_i64,
                     &date_str,
                     &command.description.as_ref(),
                     &amount_str,

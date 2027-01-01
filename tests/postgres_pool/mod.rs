@@ -452,3 +452,85 @@ fn postgres_split_preserves_legacy_basis() {
         .unwrap();
     assert_eq!(basis, Decimal::ONE);
 }
+
+#[test]
+#[ignore]
+fn independent_journals_commit_before_an_unrelated_manual_rollback() {
+    if !postgres_available() {
+        return;
+    }
+    let (exec, mut ctx) = setup_postgres();
+    run_batch(&exec, &mut ctx, OPEN_BOOKS);
+    let mut other = ctx.clone();
+    run_batch(
+        &exec,
+        &mut other,
+        &format!("CREATE ENTITY 'other'; USE ENTITY 'other'; {OPEN_BOOKS}"),
+    );
+
+    let mut tx = exec.begin_transaction(&mut ctx).unwrap();
+    tx.execute(&lexer::parse(DEPOSIT).unwrap()[0]).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            run_batch(&exec, &mut other, DEPOSIT);
+            sender.send(()).unwrap();
+        });
+        // Always release the first writer before joining, even on regression.
+        let completed = receiver.recv_timeout(TIMEOUT);
+        tx.rollback().unwrap();
+        worker.join().unwrap();
+        completed.expect("independent writer waited for another entity's rollback");
+    });
+    for (ctx, expected) in [(&mut ctx, "0"), (&mut other, "100")] {
+        let result = run_batch(&exec, ctx, CHECK_BANK);
+        assert_money(&result[0].variables["bank"], expected, "independent commit");
+    }
+    run_batch(&exec, &mut ctx, DEPOSIT);
+    let mut client = postgres::Client::connect(&pg_connection_string(), postgres::NoTls).unwrap();
+    let numbers: Vec<i64> = client
+        .query("SELECT sequence FROM journals ORDER BY sequence", &[])
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        numbers,
+        [2, 3],
+        "rolled-back allocations must not be reused"
+    );
+}
+
+#[test]
+#[ignore]
+fn journal_sequence_upgrade_respects_counter_and_existing_journals() {
+    if !postgres_available() {
+        return;
+    }
+    for (old, counter, next) in [(40, 60, 61), (70, 60, 71)] {
+        let (exec, mut ctx) = setup_postgres();
+        run_batch(&exec, &mut ctx, &format!("{OPEN_BOOKS}{DEPOSIT}"));
+        drop(exec);
+        let url = pg_connection_string();
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        client
+            .batch_execute(&format!(
+                "DROP SEQUENCE dblentry_journal_seq;
+            UPDATE journals SET sequence={old};
+            CREATE TABLE sequence_counter(id INTEGER PRIMARY KEY, value BIGINT NOT NULL);
+            INSERT INTO sequence_counter VALUES (1,{counter});"
+            ))
+            .unwrap();
+        for expected in [next, next + 2] {
+            let (exec, mut ctx) = setup_with_storage(Arc::new(PostgresStorage::new(&url).unwrap()));
+            run_batch(&exec, &mut ctx, DEPOSIT);
+            let value: i64 = client
+                .query_one("SELECT MAX(sequence) FROM journals", &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(value, expected);
+            // Reserve one more number and roll back. A reopen must not rewind it.
+            run_batch(&exec, &mut ctx, &format!("BEGIN; {DEPOSIT} ROLLBACK;"));
+        }
+    }
+}
