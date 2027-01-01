@@ -82,6 +82,8 @@ pub struct StatementTxn {
 
 #[derive(Debug, Clone, PartialEq, Hash, Eq)]
 pub struct TrialBalanceItem {
+    /// True only for the synthetic income statement total.
+    pub is_net_income: bool,
     pub account_id: Arc<str>,
     pub account_type: AccountType,
     pub balance: Decimal,

@@ -609,6 +609,7 @@ impl StorageBackend for PostgresStorage {
         rows.iter()
             .map(|row| {
                 Ok(dblentry_core::TrialBalanceItem {
+                    is_net_income: false,
                     account_id: row.get::<_, &str>(0).into(),
                     account_type: str_to_account_type(row.get(1)),
                     balance: decimal_value(row.get(2))?,

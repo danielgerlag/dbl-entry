@@ -86,3 +86,44 @@ test('a late balance sheet cannot overwrite the selected income statement', asyn
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   await expect(page.locator('.grand-total-row:visible')).toContainText('Net Income')
 })
+
+test('a real NET_INCOME account contributes to revenue and old dashboards cannot replace new ones', async ({ page }) => {
+  const first = 'income' + Date.now()
+  const second = first + 'Other'
+  const seed = await page.request.post('/fql', {
+    data: `CREATE ENTITY '${second}'; USE ENTITY '${second}'; CREATE ACCOUNT @other ASSET;
+      CREATE ENTITY '${first}'; USE ENTITY '${first}'; CREATE ACCOUNT @bank ASSET;
+      CREATE ACCOUNT @NET_INCOME INCOME; CREATE ACCOUNT @fee EXPENSE;
+      CREATE JOURNAL 2025-01-01, 100, 'sales' DEBIT @bank, CREDIT @NET_INCOME;
+      CREATE JOURNAL 2025-01-01, 25, 'expense' CREDIT @bank, DEBIT @fee;`,
+  })
+  expect((await seed.json()).success).toBe(true)
+  await page.clock.install({ time: new Date('2025-05-01T12:00:00Z') })
+  await page.goto('/reports')
+  const selector = page.locator('.entity-selector select')
+  await selector.selectOption(first)
+  await expect(page.locator('.retained-earnings-row')).toContainText('75.00')
+  await page.getByRole('tab', { name: 'Income Statement' }).click()
+  await expect(page.locator('.report-body:visible .subtotal-row span:last-child')).toHaveText(['100.00', '25.00'])
+  await expect(page.locator('.report-body:visible .grand-total-row')).toContainText('75.00')
+
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const forFirst = (body: string | null) => body?.includes(`'${first}'`) && body.includes('account_count')
+  await page.route('**/api/v1/fql', async route => {
+    if (forFirst(route.request().postData())) await gate
+    await route.continue()
+  })
+  const pending = page.waitForRequest(r => !!forFirst(r.postData()))
+  await page.getByRole('link', { name: 'Dashboard' }).click()
+  await pending
+  await selector.selectOption(second)
+  const account = page.getByRole('cell', { name: 'other', exact: true })
+  await expect(account).toBeVisible()
+  const late = page.waitForResponse(r => !!forFirst(r.request().postData()))
+  release()
+  await (await late).finished()
+  await page.waitForLoadState('networkidle')
+  await expect(account).toBeVisible()
+  await expect(page.locator('.kpi-card .value').first()).toHaveText('1')
+})

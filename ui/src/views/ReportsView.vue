@@ -172,7 +172,7 @@
 import { formatMoney, amount, sumAmounts } from '../lib/money'
 import { ref, computed, onMounted, watch } from 'vue'
 import { useEntityStore } from '../stores/entity'
-import { executeFqlV1, type TrialBalanceItemDto } from '../api/client'
+import { executeFqlV1, errorMessage, type TrialBalanceItemDto } from '../api/client'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import DatePicker from 'primevue/datepicker'
@@ -211,10 +211,14 @@ const retainedEarnings = computed(() => {
 const totalEquity = computed(() => sumBalances(equityAccounts.value) + retainedEarnings.value)
 const hasBalanceSheetData = computed(() => bsItems.value.length > 0)
 
-// Income Statement computed
-const revenue = computed(() => isItems.value.filter(i => i.account_type === 'income' && i.account_id !== 'NET_INCOME'))
-const expenses = computed(() => isItems.value.filter(i => i.account_type === 'expense' && i.account_id !== 'NET_INCOME'))
-const netIncomeItem = computed(() => isItems.value.find(i => i.account_id === 'NET_INCOME'))
+// Older servers always appended the summary last.
+const netIncomeItem = computed(() => {
+  const last = isItems.value[isItems.value.length - 1]
+  return isItems.value.find(i => i.is_net_income) ??
+    (last?.is_net_income === undefined && last?.account_id === 'NET_INCOME' ? last : undefined)
+})
+const revenue = computed(() => isItems.value.filter(i => i.account_type === 'income' && i !== netIncomeItem.value))
+const expenses = computed(() => isItems.value.filter(i => i.account_type === 'expense' && i !== netIncomeItem.value))
 const totalRevenue = computed(() => sumBalances(revenue.value))
 const totalExpenses = computed(() => sumBalances(expenses.value))
 const hasIncomeStatementData = computed(() => isItems.value.length > 0)
@@ -233,7 +237,7 @@ async function fetchReport() {
     const resp = await executeFqlV1(query, entityStore.activeEntity)
     if (request !== latestRequest) return
     if (!resp.success) {
-      error.value = resp.error || 'Failed to fetch report data'
+      error.value = errorMessage(resp.error, 'Failed to fetch report data')
       return
     }
     const bsVal = resp.results.find(r => r.name === 'bs')?.value

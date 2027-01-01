@@ -66,7 +66,7 @@ import Chart from 'primevue/chart'
 
 const store = useDblEntryStore()
 const entityStore = useEntityStore()
-const dateModel = ref(new Date())
+const dateModel = ref(new Date(store.effectiveDate + 'T00:00:00'))
 
 function onDateChange() {
   if (dateModel.value) {
