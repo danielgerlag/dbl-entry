@@ -446,15 +446,18 @@ impl ScalarFunction for Units {
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
         };
 
-        let _date = match args.get(1) {
+        let date = match args.get(1) {
             Some(DataValue::Date(d)) => *d,
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let total =
-            self.storage
-                .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
+        let total = self.storage.get_total_units_at(
+            context.get_entity_id(),
+            account_id,
+            date,
+            dim.as_ref(),
+        )?;
         Ok(DataValue::Money(total))
     }
 }
@@ -487,9 +490,12 @@ impl ScalarFunction for MarketValue {
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let units =
-            self.storage
-                .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
+        let units = self.storage.get_total_units_at(
+            context.get_entity_id(),
+            account_id,
+            date,
+            dim.as_ref(),
+        )?;
         let rate_id = self
             .storage
             .try_get_unit_rate_id(context.get_entity_id(), account_id)?
@@ -535,9 +541,12 @@ impl ScalarFunction for UnrealizedGain {
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let units =
-            self.storage
-                .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
+        let units = self.storage.get_total_units_at(
+            context.get_entity_id(),
+            account_id,
+            date,
+            dim.as_ref(),
+        )?;
         let rate_id = self
             .storage
             .try_get_unit_rate_id(context.get_entity_id(), account_id)?
@@ -581,22 +590,25 @@ impl ScalarFunction for CostBasis {
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
         };
 
-        let _date = match args.get(1) {
+        let date = match args.get(1) {
             Some(DataValue::Date(d)) => *d,
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let units =
-            self.storage
-                .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
+        let units = self.storage.get_total_units_at(
+            context.get_entity_id(),
+            account_id,
+            date,
+            dim.as_ref(),
+        )?;
         if units == Decimal::ZERO {
             return Ok(DataValue::Money(Decimal::ZERO));
         }
 
-        let lots = self
-            .storage
-            .get_lots(context.get_entity_id(), account_id, dim.as_ref())?;
+        let lots =
+            self.storage
+                .get_lots_at(context.get_entity_id(), account_id, date, dim.as_ref())?;
         let mut total = dblentry_core::decimal::ExactSum::default();
         for lot in lots {
             total.push(lot.total_cost);
@@ -631,15 +643,15 @@ impl ScalarFunction for Lots {
             _ => return Err(EvaluationError::InvalidArgument("account_id".to_string())),
         };
 
-        let _date = match args.get(1) {
+        let date = match args.get(1) {
             Some(DataValue::Date(d)) => *d,
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
         let dim = extract_dimension_arg(&args, 2);
-        let lots = self
-            .storage
-            .get_lots(context.get_entity_id(), account_id, dim.as_ref())?;
+        let lots =
+            self.storage
+                .get_lots_at(context.get_entity_id(), account_id, date, dim.as_ref())?;
         Ok(DataValue::Lots(lots))
     }
 }

@@ -193,6 +193,57 @@ pub trait StorageBackend: Send + Sync {
         let ratio = crate::decimal::SplitRatio::new(new_units, old_units)?;
         self.split_lots(entity_id, account_id, ratio.units(Decimal::ONE)?, dimension)
     }
+    /// Historical reads are inclusive through the end of the requested date.
+    /// Dated writes must exclude later purchases and preserve prior holdings.
+    /// None is reserved for the legacy undated storage operations.
+    fn get_lots_at(
+        &self,
+        _entity_id: &str,
+        _account_id: &str,
+        _date: Date,
+        _dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Vec<LotItem>, StorageError> {
+        Err(StorageError::Other(
+            "backend does not support dated inventory".into(),
+        ))
+    }
+    fn get_total_units_at(
+        &self,
+        _entity_id: &str,
+        _account_id: &str,
+        _date: Date,
+        _dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Decimal, StorageError> {
+        Err(StorageError::Other(
+            "backend does not support dated inventory".into(),
+        ))
+    }
+    fn deplete_lots_at(
+        &self,
+        _entity_id: &str,
+        _account_id: &str,
+        _date: Option<Date>,
+        _units: Decimal,
+        _method: &CostMethod,
+        _dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
+    ) -> Result<Decimal, StorageError> {
+        Err(StorageError::Other(
+            "backend does not support dated inventory".into(),
+        ))
+    }
+    fn split_lots_at(
+        &self,
+        _entity_id: &str,
+        _account_id: &str,
+        _date: Option<Date>,
+        _new_units: Decimal,
+        _old_units: Decimal,
+        _dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Other(
+            "backend does not support dated inventory".into(),
+        ))
+    }
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>>;
     /// Use this in scripts and service endpoints so failures cannot become empty data.
     fn try_get_unit_rate_id(

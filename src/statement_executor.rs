@@ -858,9 +858,10 @@ impl StatementExecutor {
             dim_map.insert(key.clone(), Arc::new(val));
         }
 
-        let cost_basis = self.storage.deplete_lots(
+        let cost_basis = self.storage.deplete_lots_at(
             &context.entity_id,
             &sell.account,
+            Some(date),
             units,
             &sell.method,
             &dim_map,
@@ -943,9 +944,17 @@ impl StatementExecutor {
                 "split quantities must be positive".into(),
             ));
         }
-        self.storage.split_lots_by_ratio(
+        let date = match self
+            .expression_evaluator
+            .evaluate_expression(&eval_ctx, &split.date)?
+        {
+            DataValue::Date(date) => date,
+            _ => return Err(EvaluationError::InvalidType),
+        };
+        self.storage.split_lots_at(
             &context.entity_id,
             &split.account,
+            Some(date),
             new_units,
             old_units,
             None,

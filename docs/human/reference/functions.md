@@ -179,6 +179,10 @@ GET max(100, 200) AS m;  -- 200
 
 These functions operate on unit-tracked accounts (created with the `UNITS` clause). All accept an optional dimension filter; hierarchical dimension values use prefix matching.
 
+Inventory reports show the closing position on the requested date. They include all postings that day in posting order. Later sales, unit credits and splits leave those historical quantities, prices and carrying amounts intact.
+
+SQLite and PostgreSQL start recording lot history automatically on upgrade. For existing lots the first available state is the stored quantity, price and carrying amount. Earlier releases did not retain enough information to reconstruct prior splits and depletions. Rebuild from original dated transactions if you need those earlier positions.
+
 ### `units()`
 
 Returns the total number of units held in a unit-tracked account at a given date.

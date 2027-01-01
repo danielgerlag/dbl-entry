@@ -315,6 +315,8 @@ SELL units UNITS OF @account AT price ON date
 
 Sells units from a unit-tracked account, depleting lots using the specified cost method (default FIFO). Automatically calculates realized gain/loss and records the proceeds.
 
+Sales and journal credits can only draw on units already purchased by the posting date. Post sales, credits and splits in chronological order for matching lots. The engine rejects an earlier change that would cross a later recorded change to those lots. Operations on the same day follow posting order. Inventory reports show end-of-day holdings.
+
 - **FIFO** (default): Depletes oldest lots first
 - **LIFO**: Depletes newest lots first
 - **AVERAGE** sells the same proportion of each matching lot. It computes the weighted cost from the remaining carrying amounts separately from the quantities. Recurring shares round half to even at 18 fractional places or finer for high-scale inputs. The last sale clears the full remaining cost.
@@ -344,7 +346,7 @@ SELL 3 UNITS OF @stock_aapl AT 180 ON 2024-07-01
 SPLIT @account new FOR old date;
 ```
 
-Records a stock split, adjusting all open lot units and cost basis proportionally. `new FOR old` describes the split ratio (e.g., `3 FOR 1` triples the units and reduces cost per unit by a factor of 3). Both sides must be positive. The engine applies the ratio to each lot before dividing. If a resulting unit count cannot be represented exactly, the entire split fails. Recurring per-unit prices round to the available decimal precision.
+A split adjusts only lots acquired by its effective date and still open on that date. It preserves their carrying amount. `new FOR old` describes the split ratio (e.g., `3 FOR 1` triples the units and reduces cost per unit by a factor of 3). Both sides must be positive. The engine applies the ratio to each lot before dividing. If a resulting unit count cannot be represented exactly, the entire split fails. Recurring per-unit prices round to the available decimal precision.
 
 ```sql
 -- 2-for-1 stock split
