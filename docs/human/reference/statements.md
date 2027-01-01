@@ -61,7 +61,7 @@ CREATE JOURNAL date, amount, 'description'
 | `DEBIT/CREDIT` | Ledger operations — must balance |
 | `N UNITS AT price` | Optional. On a unit-tracked account, creates a lot with `N` units at the given cost per unit |
 
-Each ledger operation can optionally specify an amount (fixed or percentage). If omitted, the full journal amount is used. For unit-tracked accounts, use `N UNITS AT price` to record lot details.
+Each ledger operation can optionally specify an amount (fixed or percentage). If omitted, the full journal amount is used. Use `N UNITS AT price` only on accounts declared with `UNITS`. A quantity on an ordinary debit or credit rejects the whole journal.
 
 **Examples:**
 
@@ -109,7 +109,7 @@ CREATE JOURNAL 2024-04-15, 6200, 'Buy AAPL (East)'
 
 ## CREATE RATE
 
-Creates a named rate for tracking time-varying values.
+Declares a named rate in the current entity. The rate appears in the list immediately, even before its first value. Repeating the declaration preserves all dated values. SQLite and PostgreSQL recover declarations from dated values on upgrade. Declare any previously unused names again because older SQL versions only stored values.
 
 **Syntax:**
 
@@ -128,7 +128,7 @@ CREATE RATE usd_eur;
 
 ## SET RATE
 
-Sets a rate value effective from a given date.
+Sets a rate value effective from a given date. Declare the name first with `CREATE RATE`. An undeclared name returns `RATE_NOT_FOUND`. A lookup before the first value of a declared rate returns `NO_RATE_FOUND`.
 
 **Syntax:**
 

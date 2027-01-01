@@ -20,6 +20,8 @@ pub enum StorageError {
     IOError(#[from] std::io::Error),
     #[error("database error: {0}")]
     DatabaseError(String),
+    #[error("amount exceeds decimal precision")]
+    AmountPrecision,
     #[error("{0}")]
     Other(String),
     #[error("no rate found for the given date")]

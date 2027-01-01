@@ -50,6 +50,7 @@ mod periods;
 mod postgres_pool;
 mod precision;
 mod receipts;
+mod storage_consistency;
 
 fn register_functions(
     registry: &FunctionRegistry,
@@ -2628,6 +2629,7 @@ fn setup_postgres() -> (StatementExecutor, ExecutionContext) {
              DROP TABLE IF EXISTS ledger_entries CASCADE;
              DROP TABLE IF EXISTS journal_dimensions CASCADE;
              DROP TABLE IF EXISTS journals CASCADE;
+             DROP TABLE IF EXISTS rate_definitions CASCADE;
              DROP TABLE IF EXISTS rates CASCADE;
              DROP TABLE IF EXISTS accounts CASCADE;
              DROP TABLE IF EXISTS sequence_counter CASCADE;
@@ -4545,7 +4547,6 @@ fn test_list_rates_sqlite() {
         time::OffsetDateTime::now_utc().date(),
         QueryVariables::new(),
     );
-    // SQLite create_rate is a no-op; rows appear after SET RATE
     execute_script(
         &exec,
         &mut ctx,

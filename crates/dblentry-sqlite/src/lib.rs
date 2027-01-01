@@ -50,10 +50,7 @@ impl Aggregate<ExactSum, String> for DecimalSum {
 
     fn finalize(&self, _: &mut Context<'_>, sum: Option<ExactSum>) -> rusqlite::Result<String> {
         // Intermediate totals can exceed Decimal::MAX before later entries cancel.
-        sum.unwrap_or_default()
-            .finish()
-            .map(|value| value.to_string())
-            .map_err(user_error)
+        Ok(sum.unwrap_or_default().into_exact_string())
     }
 }
 
@@ -240,6 +237,22 @@ impl SqliteStorage {
             tx.execute_batch("ALTER TABLE lots ADD COLUMN remaining_cost TEXT")
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         }
+        let has_definitions: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rate_definitions')",
+            [], |row| row.get(0))
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        if !has_definitions {
+            tx.execute_batch(
+                "CREATE TABLE rate_definitions (
+                    entity_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    PRIMARY KEY(entity_id, id)
+                );
+                INSERT INTO rate_definitions (entity_id, id)
+                    SELECT DISTINCT entity_id, id FROM rates;",
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        }
         // Recover the latest change once on upgrade. Subsequent purchases
         // read the date with the existing account primary-key lookup.
         let has_change_date: bool = tx.query_row(
@@ -410,39 +423,55 @@ impl StorageBackend for SqliteStorage {
         Ok(())
     }
 
-    fn create_rate(&self, _entity_id: &str, _rate: &CreateRateCommand) -> Result<(), StorageError> {
+    fn create_rate(&self, entity_id: &str, rate: &CreateRateCommand) -> Result<(), StorageError> {
         let _session = self.session.lock();
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO rate_definitions(entity_id,id) VALUES (?1,?2) ON CONFLICT DO NOTHING",
+                params![entity_id, rate.id.as_ref()],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         Ok(())
     }
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO rates (id, date, value, entity_id) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                command.id.as_ref(),
-                date_to_str(command.date),
-                command.rate.to_string(),
-                entity_id
-            ],
-        )
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let changed = conn
+            .execute(
+                "INSERT OR REPLACE INTO rates (id, date, value, entity_id)
+             SELECT id, ?2, ?3, entity_id FROM rate_definitions WHERE id=?1 AND entity_id=?4",
+                params![
+                    command.id.as_ref(),
+                    date_to_str(command.date),
+                    command.rate.to_string(),
+                    entity_id
+                ],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        if changed == 0 {
+            return Err(StorageError::RateNotFound(command.id.to_string()));
+        }
         Ok(())
     }
 
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError> {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
-        let result: Result<String, _> = conn.query_row(
-            "SELECT value FROM rates WHERE entity_id = ?1 AND id = ?2 AND date <= ?3 ORDER BY date DESC LIMIT 1",
+        let result: Result<Option<String>, _> = conn.query_row(
+            "SELECT (SELECT value FROM rates WHERE entity_id = ?1 AND id = ?2 AND date <= ?3 ORDER BY date DESC LIMIT 1) FROM rate_definitions WHERE entity_id=?1 AND id=?2",
             params![entity_id, id, date_to_str(date)],
             |row| row.get(0),
         );
         match result {
-            Ok(val) => Decimal::from_str(&val)
+            Ok(Some(val)) => Decimal::from_str(&val)
                 .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e))),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Err(StorageError::NoRateFound),
+            Ok(None) => Err(StorageError::NoRateFound),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Err(StorageError::RateNotFound(id.to_string()))
+            }
             Err(e) => Err(StorageError::DatabaseError(e.to_string())),
         }
     }
@@ -454,6 +483,8 @@ impl StorageBackend for SqliteStorage {
     ) -> Result<(), StorageError> {
         let _session = self.session.lock();
         command.validate_balance()?;
+        command
+            .validate_unit_accounts(|id| Ok(self.try_get_unit_rate_id(entity_id, id)?.is_some()))?;
         let mut connection = self.conn.lock().unwrap();
         // rusqlite rolls an unreleased savepoint back on drop, even for
         // direct calls without a surrounding script.
@@ -958,7 +989,7 @@ impl StorageBackend for SqliteStorage {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT DISTINCT id FROM rates WHERE entity_id = ?1 ORDER BY id")
+            .prepare("SELECT id FROM rate_definitions WHERE entity_id = ?1 ORDER BY id")
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let rows = stmt
             .query_map(params![entity_id], |row| {

@@ -192,6 +192,20 @@ impl PostgresStorage {
 
             ALTER TABLE lots ADD COLUMN IF NOT EXISTS remaining_cost TEXT;
 
+            -- Serialize the one-time upgrade with the preceding ALTER on lots.
+            DO $$
+            BEGIN
+              IF to_regclass('rate_definitions') IS NULL THEN
+                CREATE TABLE rate_definitions (
+                    entity_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    PRIMARY KEY(entity_id, id)
+                );
+                INSERT INTO rate_definitions (entity_id, id)
+                    SELECT DISTINCT entity_id, id FROM rates;
+              END IF;
+            END $$;
+
             CREATE TABLE IF NOT EXISTS lot_history (
                 lot_id BIGINT NOT NULL REFERENCES lots(id) ON DELETE CASCADE,
                 changed_on TEXT NOT NULL,
@@ -395,8 +409,14 @@ impl StorageBackend for PostgresStorage {
         Ok(())
     }
 
-    fn create_rate(&self, _entity_id: &str, _rate: &CreateRateCommand) -> Result<(), StorageError> {
-        // Rate creation is a no-op; rates are stored via set_rate
+    fn create_rate(&self, entity_id: &str, rate: &CreateRateCommand) -> Result<(), StorageError> {
+        let conn = self.pool.checkout()?;
+        conn.borrow_mut()
+            .execute(
+                "INSERT INTO rate_definitions(entity_id,id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+                &[&entity_id, &rate.id.as_ref()],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         Ok(())
     }
 
@@ -405,13 +425,17 @@ impl StorageBackend for PostgresStorage {
         let mut client = conn.borrow_mut();
         let date_str = date_to_str(command.date);
         let val_str = command.rate.to_string();
-        client
+        let changed = client
             .execute(
-                "INSERT INTO rates (id, date, value, entity_id) VALUES ($1, $2, $3, $4)
+                "INSERT INTO rates (id, date, value, entity_id)
+                 SELECT id, $2, $3, entity_id FROM rate_definitions WHERE id=$1 AND entity_id=$4
                  ON CONFLICT (entity_id, id, date) DO UPDATE SET value = $3",
                 &[&command.id.as_ref(), &date_str, &val_str, &entity_id],
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        if changed == 0 {
+            return Err(StorageError::RateNotFound(command.id.to_string()));
+        }
         Ok(())
     }
 
@@ -420,16 +444,18 @@ impl StorageBackend for PostgresStorage {
         let mut client = conn.borrow_mut();
         let date_str = date_to_str(date);
         let result = client.query_opt(
-            "SELECT value FROM rates WHERE entity_id = $1 AND id = $2 AND date <= $3 ORDER BY date DESC LIMIT 1",
+            "SELECT (SELECT value FROM rates WHERE entity_id = $1 AND id = $2 AND date <= $3 ORDER BY date DESC LIMIT 1) FROM rate_definitions WHERE entity_id=$1 AND id=$2",
             &[&entity_id, &id, &date_str],
         );
         match result {
             Ok(Some(row)) => {
-                let val: String = row.get(0);
+                let val = row
+                    .get::<_, Option<String>>(0)
+                    .ok_or(StorageError::NoRateFound)?;
                 Decimal::from_str(&val)
                     .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))
             }
-            Ok(None) => Err(StorageError::NoRateFound),
+            Ok(None) => Err(StorageError::RateNotFound(id.to_string())),
             Err(e) => Err(StorageError::DatabaseError(e.to_string())),
         }
     }
@@ -454,6 +480,8 @@ impl StorageBackend for PostgresStorage {
         }) {
             self.prepare_script(&[entity_id])?;
         }
+        command
+            .validate_unit_accounts(|id| Ok(self.try_get_unit_rate_id(entity_id, id)?.is_some()))?;
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let jid = Uuid::new_v4().to_string();
@@ -935,7 +963,7 @@ impl StorageBackend for PostgresStorage {
         let mut client = conn.borrow_mut();
         let rows = client
             .query(
-                "SELECT DISTINCT id FROM rates WHERE entity_id = $1 ORDER BY id",
+                "SELECT id FROM rate_definitions WHERE entity_id = $1 ORDER BY id",
                 &[&entity_id],
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
