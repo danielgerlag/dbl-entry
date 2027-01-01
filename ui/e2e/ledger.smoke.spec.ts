@@ -258,6 +258,25 @@ test('account and statement responses stay with the correct book and filter', as
   await expect(cell('second-only')).toHaveCount(0)
   await expect(load).toBeDisabled()
 
+  // A save that finishes after returning to its book still updates the list.
+  const returning = await delayFql(page, 'CREATE ACCOUNT @returning', '**/fql')
+  const open = page.getByRole('button', { name: 'Create Account' })
+  await open.click()
+  await dialog.getByPlaceholder('e.g. bank').fill('returning')
+  await submit.click()
+  await returning.blocked
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await entity.selectOption(b)
+  await expect(cell('other')).toBeVisible()
+  await entity.selectOption(a)
+  await expect(cell('second')).toBeVisible()
+  await expect(open).toBeDisabled()
+  await returning.finish()
+  await expect(cell('returning')).toBeVisible()
+  await expect(open).toBeEnabled()
+  await expect(page.getByText('Account created', { exact: true })).toHaveCount(0)
+  await cell('second').click()
+
   // The statement will be empty, but its notification belongs to this view.
   await page.getByPlaceholder('e.g. Customer').fill('Project')
   await page.getByPlaceholder('e.g. Acme').fill('missing')

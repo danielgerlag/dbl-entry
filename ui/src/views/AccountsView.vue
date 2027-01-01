@@ -81,6 +81,15 @@
   </div>
 </template>
 
+<script lang="ts">
+import { reactive, shallowRef } from 'vue'
+
+// Writes outlive navigation. Block duplicate submissions per book and let
+// the currently mounted view refresh if its book receives a new account.
+const creatingBooks = reactive(new Set<string>())
+const accountCreated = shallowRef<{ entity: string }>()
+</script>
+
 <script setup lang="ts">
 import { formatMoney } from '../lib/money'
 import { computed, ref, onBeforeUnmount, watch } from 'vue'
@@ -103,7 +112,7 @@ const selectedAccount = ref<TrialBalanceItemDto | null>(null)
 const statement = ref<StatementTxnDto[]>([])
 const stmtLoading = ref(false)
 const showCreate = ref(false)
-const creating = ref(false)
+const creating = computed(() => creatingBooks.has(entityStore.activeEntity))
 const newId = ref('')
 const newType = ref('ASSET')
 const accountTypes = ['ASSET', 'LIABILITY', 'EQUITY', 'INCOME', 'EXPENSE']
@@ -192,30 +201,34 @@ async function doCreate() {
   const id = newId.value
   const type = newType.value
   if (!id || creating.value) return
-  creating.value = true
+  const entity = entityStore.activeEntity
+  creatingBooks.add(entity)
   const request = ++createRequest
   try {
-    const response = await executeFql(`CREATE ACCOUNT @${id} ${type};`, entityStore.activeEntity)
+    const response = await executeFql(`CREATE ACCOUNT @${id} ${type};`, entity)
+    if (response.success) accountCreated.value = { entity }
     if (request !== createRequest) return
     if (!response.success) throw new Error(errorMessage(response.error, 'Could not create account'))
     toast.add({ severity: 'success', summary: 'Account created', detail: `@${id} (${type})`, life: 3000 })
     showCreate.value = false
     newId.value = ''
-    void loadAccounts()
   } catch (e: any) {
     if (request !== createRequest) return
     toast.add({ severity: 'error', summary: 'Error', detail: e.message, life: 5000 })
   } finally {
-    if (request === createRequest) creating.value = false
+    creatingBooks.delete(entity)
   }
 }
 
 function invalidateRequests() {
   ++createRequest
-  creating.value = false
   ++accountsRequest
   ++statementRequest
 }
+
+watch(accountCreated, created => {
+  if (created?.entity === entityStore.activeEntity) void loadAccounts()
+}, { flush: 'sync' })
 
 onBeforeUnmount(invalidateRequests)
 watch(() => entityStore.activeEntity, () => {
