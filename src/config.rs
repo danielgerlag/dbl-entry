@@ -9,9 +9,9 @@ use serde::Deserialize;
     about = "DblEntry - A Layer 2 database for double-entry bookkeeping"
 )]
 pub struct CliArgs {
-    /// Path to config file
-    #[arg(short, long, default_value = "dblentry.toml")]
-    pub config: String,
+    /// Path to config file (defaults to dblentry.toml if present)
+    #[arg(short, long)]
+    pub config: Option<std::path::PathBuf>,
 
     /// Port to listen on (overrides config file)
     #[arg(short, long)]
@@ -27,6 +27,7 @@ pub struct CliArgs {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_server")]
     pub server: ServerConfig,
@@ -48,10 +49,11 @@ pub struct Config {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     /// Storage backend: "memory", "sqlite", or "postgres"
-    #[serde(default = "default_storage_backend")]
-    pub backend: String,
+    #[serde(default)]
+    pub backend: Backend,
 
     /// Path to SQLite database file (only used when backend = "sqlite")
     #[serde(default = "default_sqlite_path")]
@@ -67,7 +69,7 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            backend: default_storage_backend(),
+            backend: Backend::default(),
             sqlite_path: default_sqlite_path(),
             postgres_url: default_postgres_url(),
             postgres_pool_size: default_postgres_pool_size(),
@@ -75,8 +77,13 @@ impl Default for StorageConfig {
     }
 }
 
-fn default_storage_backend() -> String {
-    "memory".to_string()
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    #[default]
+    Memory,
+    Sqlite,
+    Postgres,
 }
 
 fn default_sqlite_path() -> String {
@@ -227,13 +234,33 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn load(cli: &CliArgs) -> Self {
-        let mut config = match std::fs::read_to_string(&cli.config) {
-            Ok(contents) => toml::from_str(&contents).unwrap_or_else(|e| {
-                eprintln!("Warning: Failed to parse config file: {}", e);
+    pub fn load(cli: &CliArgs) -> Result<Self, String> {
+        let path = cli
+            .config
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("dblentry.toml"));
+        let mut config = match std::fs::read_to_string(path) {
+            Ok(contents) => toml::from_str::<Self>(&contents).map_err(|error| {
+                // TOML's formatted diagnostic includes the input line, which may contain secrets.
+                let position = error
+                    .span()
+                    .map(|span| format!(" at byte {}", span.start))
+                    .unwrap_or_default();
+                format!(
+                    "Invalid configuration in {}{position}. Check TOML syntax and field names. \
+                     Supported storage backends are memory, sqlite and postgres.",
+                    path.display()
+                )
+            })?,
+            Err(error) if cli.config.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
                 Config::default()
-            }),
-            Err(_) => Config::default(),
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Cannot read configuration {}: {error}",
+                    path.display()
+                ))
+            }
         };
 
         // CLI overrides
@@ -244,7 +271,7 @@ impl Config {
             config.logging.level = level.clone();
         }
 
-        config
+        Ok(config)
     }
 
     pub fn listen_addr(&self) -> SocketAddr {
