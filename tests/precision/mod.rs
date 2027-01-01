@@ -640,13 +640,31 @@ backend_test!(
 backend_test!(
     percentage_boolean_boundaries,
     |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        for id in ["order", "or", "and", "as"] {
+            ctx.variables.insert(id.into(), DataValue::Int(5));
+        }
+        for keyword in ["end", "then", "else", "when"] {
+            ctx.variables.insert(keyword.into(), DataValue::Bool(true));
+            let rows = run_batch(
+                exec,
+                ctx,
+                &format!(
+                    "GET 30% > 10% AND {keyword} AS flag,
+                 CASE WHEN 30% > 10% AND {keyword} THEN 1 ELSE 0 END AS branch;"
+                ),
+            );
+            assert_eq!(
+                rows[0].variables["flag"],
+                DataValue::Bool(true),
+                "{keyword}"
+            );
+            assert_eq!(rows[0].variables["branch"], DataValue::Int(1), "{keyword}");
+        }
         ctx.variables.insert(
             "end".into(),
             DataValue::Map([("enabled".into(), DataValue::Bool(true))].into()),
         );
-        for id in ["order", "or", "and", "as", "then"] {
-            ctx.variables.insert(id.into(), DataValue::Int(5));
-        }
+        ctx.variables.insert("then".into(), DataValue::Int(5));
         let rows = run_batch(
             exec,
             ctx,
@@ -666,6 +684,12 @@ backend_test!(
                  17% or -2 AS diff, 17% and -2 AS other,
                  0 < 17% or AS compared, 0 = 17% and -2 AS subtracted,
                  CASE WHEN 0 < 17% or THEN 1 ELSE 0 END AS matched,
+                 CASE WHEN 0 < 17% or THEN -1 ELSE 0 END AS minus,
+                 CASE WHEN 0 < 17% and THEN (1) ELSE 0 END AS parens,
+                 CASE WHEN TRUE THEN 0 < 17% or END AS last,
+                 CASE WHEN TRUE THEN 0 < 17% or ELSE (FALSE) END AS middle,
+                 CASE 17% or WHEN 1 THEN 0 WHEN 2 THEN
+                     CASE WHEN 0 < 17% and THEN -1 ELSE 1 END ELSE 2 END AS nested,
                  CASE WHEN TRUE THEN 17% or END AS branch,
                  CASE WHEN FALSE THEN 0 ELSE 17% and END AS alternate,
                  30% > 10% AND -2 < 0 AS negative,
@@ -692,6 +716,11 @@ backend_test!(
         assert_eq!(vars["compared"], DataValue::Bool(true));
         assert_eq!(vars["subtracted"], DataValue::Bool(true));
         assert_eq!(vars["matched"], DataValue::Int(1));
+        assert_eq!(vars["minus"], DataValue::Int(-1));
+        assert_eq!(vars["parens"], DataValue::Int(1));
+        assert_eq!(vars["last"], DataValue::Bool(true));
+        assert_eq!(vars["middle"], DataValue::Bool(true));
+        assert_eq!(vars["nested"], DataValue::Int(-1));
         for id in ["diff", "other"] {
             assert_eq!(vars[id], DataValue::Int(0), "{id}");
         }

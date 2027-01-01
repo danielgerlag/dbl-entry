@@ -5,6 +5,7 @@ use peg::{error::ParseError, str::LineCol};
 use std::collections::BTreeMap;
 use time::{Date, Month};
 
+type Delimiters = &'static [&'static str];
 type Comparison = fn(Expression, Expression) -> Expression;
 
 peg::parser! {
@@ -165,8 +166,6 @@ peg::parser! {
         // negative comparison can start the next Boolean condition.
         rule logical_operand()
             = !(kw_as() __+ ident() __* ("," / ";" / ![_]))
-              !((kw_end() / kw_then() / kw_else() / kw_when()) !alpha_num()
-                !("." / __* ("(" / operand_suffix() / kw_and() / kw_or())))
               !(kw_in() __* "[" / kw_is() __+ (kw_not() __+)? kw_null() !alpha_num())
               (alpha() / num() / "'" / "@" / "$" / "(" / "["
                / "-" num()+ ("." num()+)? "%"? __* operand_suffix())
@@ -210,19 +209,43 @@ peg::parser! {
             = z:expression() _* kw_as() _* a:ident() { UnaryExpression::alias(z, a) }
             / expression()
 
+        rule delimiter(stops: Delimiters)
+            = word:$(kw_then() / kw_when() / kw_else() / kw_end()) !alpha_num() {?
+                if stops.iter().any(|s| word.eq_ignore_ascii_case(s)) { Ok(()) } else { Err("CASE delimiter") }
+            }
+
+        // Try the normal expression first, since CASE keywords can be
+        // variables. If it consumed the required delimiter as an operand
+        // after "% or" or "% and", retry this field with that boundary.
+        rule case_field(stops: Delimiters) -> Expression
+            = e:expression() &(__+ delimiter(stops)) { e }
+            / e:expression_before(stops) &(__+ delimiter(stops)) { e }
+
         // END terminates a CASE branch, but is also a legal variable name.
         rule case_result() -> Expression
             = p:percentage() &(__+ kw_end() !alpha_num()) { UnaryExpression::literal(p) }
-            / expression()
+            / case_field(&["END"])
 
+        rule then_result() -> Expression
+            // Prefer a complete ELSE branch over an apparent call to
+            // "else" or subtraction from it (ELSE (1) or ELSE -1).
+            = e:expression_before(&["ELSE"]) &(__+ else_expression() kw_end()) { e }
+            / e:case_result() { e }
+            / case_field(&["WHEN", "ELSE"])
+
+        #[cache]
         rule when_expression() -> (Expression, Expression)
-            = kw_when() __+ when:expression() __+ kw_then() __+ then:case_result() __+ { (when, then) }
+            = kw_when() __+ when:case_field(&["THEN"]) __+ kw_then() __+ then:then_result() __+ { (when, then) }
 
+        #[cache]
         rule else_expression() -> Expression
             = kw_else() __+ else_:case_result() __+ { else_ }
 
-            #[cache_left_rec]
+        #[cache_left_rec]
         pub rule expression() -> Expression
+            = expression_before(&[])
+
+        rule expression_before(stops: Delimiters) -> Expression
             = precedence!{
                 a:(@) __* kw_and() __* b:@ { BinaryExpression::and(a, b) }
                 a:(@) __* kw_or() __* b:@ { BinaryExpression::or(a, b) }
@@ -232,7 +255,7 @@ peg::parser! {
                 // A percentage ending a comparison can precede AND or OR.
                 // Outside a comparison those names remain modulo operands,
                 // including before subtraction or a CASE terminator.
-                a:(@) __* op:comparison() __* p:percentage() &(__+ (kw_and() / kw_or()) !alpha_num() __* logical_operand()) {
+                a:(@) __* op:comparison() __* p:percentage() &(__+ (kw_and() / kw_or()) !alpha_num() __* !delimiter(stops) logical_operand()) {
                     op(a, UnaryExpression::literal(p))
                 }
                 a:(@) __* op:comparison() __* b:@ { op(a, b) }
@@ -250,7 +273,7 @@ peg::parser! {
                 e:(@) __+ kw_is() _+ kw_null() { UnaryExpression::is_null(e) }
                 e:(@) __+ kw_is() _+ kw_not() _+ kw_null() { UnaryExpression::is_not_null(e) }
                 kw_with() __+ kw_rate() __+ r:ident() { UnaryExpression::rate(r) }
-                kw_case() __* mtch:expression()? __* when:when_expression()+ __* else_:else_expression()? __* kw_end() { CaseExpression::case(mtch, when, else_) }
+                kw_case() __* mtch:case_field(&["WHEN"])? __* when:when_expression()+ __* else_:else_expression()? __* kw_end() { CaseExpression::case(mtch, when, else_) }
                 kw_case() __* when:when_expression()+ __* else_:else_expression()? __* kw_end() { CaseExpression::case(None, when, else_) }
                 "$" name:ident() { UnaryExpression::parameter(name) }
                 l:literal() { UnaryExpression::literal(l) }
