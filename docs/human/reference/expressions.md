@@ -91,3 +91,6 @@ identifier.key
 - Integer operations use checked signed 64-bit arithmetic. Integer division truncates toward zero. Overflow rejects the script and rolls back its postings.
 - Use a decimal operand for larger amounts or fractional division. For example, `4000000000.0 * 3000000000` yields `12000000000000000000`.
 - Comparisons, `IN` and `CASE` compare integers and money by exact decimal value. Unsupported type pairs return a type error.
+
+- Searched `CASE WHEN`, `NOT`, `AND` and `OR` require Boolean conditions. Missing parameters and unsupported arithmetic operand pairs raise errors. Use `IS NULL` to test an explicit null.
+- Fractional exponents are reduced to a fraction. The root and power must fit exactly in ledger decimals. For example, `4 ^ 0.5` returns 2 and `(-32) ^ 0.2` returns −2. Inexact results such as `2 ^ 0.5` and non-real results such as `(-4) ^ 0.5` reject the script.

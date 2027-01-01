@@ -1,4 +1,4 @@
-use dblentry_core::decimal::{add_amount, decimal_value, multiply_amount};
+use dblentry_core::decimal::{add_amount, decimal_value, fractional_power, multiply_amount};
 use std::{collections::BTreeMap, sync::Arc};
 
 use rust_decimal::{Decimal, MathematicalOps};
@@ -173,7 +173,7 @@ impl ExpressionEvaluator {
         let value = self.evaluate_expression(context, expression)?;
         match value {
             DataValue::Bool(b) => Ok(b),
-            _ => Ok(false),
+            _ => Err(EvaluationError::InvalidType),
         }
     }
 
@@ -241,10 +241,10 @@ impl ExpressionEvaluator {
                 },
                 _ => DataValue::Null,
             },
-            ast::UnaryExpression::Parameter(p) => match context.get_variable(p) {
-                Some(v) => v.clone(),
-                None => DataValue::Null,
-            },
+            ast::UnaryExpression::Parameter(p) => context
+                .get_variable(p)
+                .cloned()
+                .ok_or_else(|| EvaluationError::UnknownIdentifier(format!("${p}")))?,
             ast::UnaryExpression::Alias { source, alias: _ } => {
                 self.evaluate_expression(context, source)?
             }
@@ -348,7 +348,7 @@ impl ExpressionEvaluator {
                     (DataValue::String(s1), DataValue::String(s2)) => {
                         DataValue::String(Arc::from(s1.to_string() + &s2))
                     }
-                    _ => DataValue::Null,
+                    _ => return Err(EvaluationError::InvalidType),
                 }
             }
             ast::BinaryExpression::Subtract(e1, e2) => {
@@ -367,7 +367,7 @@ impl ExpressionEvaluator {
                     (DataValue::Money(n1), DataValue::Int(n2)) => {
                         DataValue::Money(add_amount(n1, -Decimal::from(n2))?)
                     }
-                    _ => DataValue::Null,
+                    _ => return Err(EvaluationError::InvalidType),
                 }
             }
             ast::BinaryExpression::Multiply(e1, e2) => {
@@ -386,7 +386,7 @@ impl ExpressionEvaluator {
                     (DataValue::Money(n1), DataValue::Int(n2)) => {
                         DataValue::Money(multiply_amount(n1, Decimal::from(n2))?)
                     }
-                    _ => DataValue::Null,
+                    _ => return Err(EvaluationError::InvalidType),
                 }
             }
             ast::BinaryExpression::Divide(e1, e2) | ast::BinaryExpression::Modulo(e1, e2) => {
@@ -449,7 +449,11 @@ impl ExpressionEvaluator {
                         if base.is_zero() && exp.is_sign_negative() && !exp.is_zero() {
                             return Err(EvaluationError::DivideByZero);
                         }
-                        DataValue::Money(base.checked_powd(exp).ok_or_else(overflow)?)
+                        if exp.fract().is_zero() {
+                            DataValue::Money(base.checked_powd(exp).ok_or_else(overflow)?)
+                        } else {
+                            DataValue::Money(fractional_power(base, exp)?)
+                        }
                     }
                 }
             }

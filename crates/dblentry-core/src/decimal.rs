@@ -70,6 +70,78 @@ pub fn multiply_amount(a: Decimal, b: Decimal) -> Result<Decimal, StorageError> 
         .ok_or_else(precision_error)
 }
 
+/// Evaluate base^(p/q) only when its reduced q-th root and the final
+/// power are exact ledger amounts. Never approximate via exp(p/q * ln(base)).
+pub fn fractional_power(base: Decimal, exponent: Decimal) -> Result<Decimal, StorageError> {
+    use bigdecimal::num_bigint::BigUint;
+
+    let mut power = exponent.mantissa().unsigned_abs();
+    let mut degree = 10_u128.pow(exponent.scale());
+    // A decimal denominator has only factors of two and five.
+    for factor in [2, 5] {
+        while degree.is_multiple_of(factor) && power.is_multiple_of(factor) {
+            degree /= factor;
+            power /= factor;
+        }
+    }
+    if base.is_sign_negative() && !base.is_zero() && degree.is_multiple_of(2) {
+        return Err(StorageError::Other("even root of a negative number".into()));
+    }
+    if power == 0 {
+        return Ok(Decimal::ONE);
+    }
+    if base.is_zero() {
+        return if exponent.is_sign_negative() {
+            Err(precision_error())
+        } else {
+            Ok(Decimal::ZERO)
+        };
+    }
+    let base = base.normalize();
+    if base.abs() == Decimal::ONE {
+        return Ok(if power.is_multiple_of(2) {
+            Decimal::ONE
+        } else {
+            base
+        });
+    }
+
+    // A normalized decimal with a finite decimal root has a scale divisible
+    // by the degree. A coefficient above one raised to degree 96 exceeds 96 bits.
+    if degree > 96 || !u128::from(base.scale()).is_multiple_of(degree) {
+        return Err(precision_error());
+    }
+    let degree = degree as u32;
+    let coefficient = BigUint::from(base.mantissa().unsigned_abs());
+    let root = coefficient.nth_root(degree);
+    if root.pow(degree) != coefficient {
+        return Err(precision_error());
+    }
+    let value = i128::try_from(root).map_err(|_| precision_error())?;
+    let mut factor =
+        Decimal::from_i128_with_scale(value * base.mantissa().signum(), base.scale() / degree);
+    if exponent.is_sign_negative() {
+        let inverse = Decimal::ONE
+            .checked_div(factor)
+            .ok_or_else(precision_error)?;
+        if multiply_amount(inverse, factor)? != Decimal::ONE {
+            return Err(precision_error());
+        }
+        factor = inverse;
+    }
+    let mut result = Decimal::ONE;
+    while power > 0 {
+        if power % 2 == 1 {
+            result = multiply_amount(result, factor)?;
+        }
+        power /= 2;
+        if power > 0 {
+            factor = multiply_amount(factor, factor)?;
+        }
+    }
+    Ok(result)
+}
+
 /// Do not round the split ratio before scaling each lot (3 * (1 / 3) != 1).
 #[derive(Clone, Copy)]
 pub struct SplitRatio {
