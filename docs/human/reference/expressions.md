@@ -88,4 +88,6 @@ identifier.key
 
 - Division by zero returns an error (does not panic)
 - Modulo by zero returns an error
-- All arithmetic uses 128-bit `Decimal` — no floating point
+- Integer operations use checked signed 64-bit arithmetic. Integer division truncates toward zero. Overflow rejects the script and rolls back its postings.
+- Use a decimal operand for larger amounts or fractional division. For example, `4000000000.0 * 3000000000` yields `12000000000000000000`.
+- Comparisons, `IN` and `CASE` compare integers and money by exact decimal value. Unsupported type pairs return a type error.

@@ -38,6 +38,37 @@ pub enum EvaluationError {
     Internal(String),
 }
 
+pub(crate) fn overflow() -> EvaluationError {
+    EvaluationError::General("numeric overflow".into())
+}
+
+fn numeric(value: &DataValue) -> Result<Decimal, EvaluationError> {
+    match value {
+        DataValue::Int(i) => Ok(Decimal::from(*i)),
+        DataValue::Money(m) => Ok(*m),
+        _ => Err(EvaluationError::InvalidType),
+    }
+}
+
+fn compare(left: &DataValue, right: &DataValue) -> Result<std::cmp::Ordering, EvaluationError> {
+    match (left, right) {
+        (DataValue::Date(a), DataValue::Date(b)) => Ok(a.cmp(b)),
+        _ => Ok(numeric(left)?.cmp(&numeric(right)?)),
+    }
+}
+
+// FQL numeric equality is independent of the representation used for storage keys.
+fn equal(left: &DataValue, right: &DataValue) -> Result<bool, EvaluationError> {
+    match (left, right) {
+        (DataValue::String(_), DataValue::String(_))
+        | (DataValue::Bool(_), DataValue::Bool(_))
+        | (DataValue::AccountId(_), DataValue::AccountId(_))
+        | (DataValue::Percentage(_), DataValue::Percentage(_))
+        | (DataValue::Null, DataValue::Null) => Ok(left == right),
+        _ => Ok(compare(left, right)?.is_eq()),
+    }
+}
+
 pub type QueryVariables = BTreeMap<Arc<str>, DataValue>;
 
 pub trait MyToString {
@@ -250,73 +281,52 @@ impl ExpressionEvaluator {
             ast::BinaryExpression::Or(c1, c2) => DataValue::Bool(
                 self.evaluate_predicate(context, c1)? || self.evaluate_predicate(context, c2)?,
             ),
-            ast::BinaryExpression::Eq(e1, e2) => match (
-                self.evaluate_expression(context, e1)?,
-                self.evaluate_expression(context, e2)?,
-            ) {
-                (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Bool(n1 == n2),
-                (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Bool(n1 == n2),
-                (DataValue::Date(n1), DataValue::Date(n2)) => DataValue::Bool(n1 == n2),
-                (DataValue::String(s1), DataValue::String(s2)) => DataValue::Bool(s1 == s2),
-                (DataValue::Bool(b1), DataValue::Bool(b2)) => DataValue::Bool(b1 == b2),
-                (DataValue::Null, DataValue::Null) => DataValue::Bool(true),
-                //(QueryValue::List(a1), QueryValue::List(a2)) => QueryValue::Bool(a1 == a2),
-                _ => DataValue::Bool(false),
-            },
-            ast::BinaryExpression::Ne(e1, e2) => match (
-                self.evaluate_expression(context, e1)?,
-                self.evaluate_expression(context, e2)?,
-            ) {
-                (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Bool(n1 != n2),
-                (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Bool(n1 != n2),
-                (DataValue::Date(n1), DataValue::Date(n2)) => DataValue::Bool(n1 != n2),
-                (DataValue::String(s1), DataValue::String(s2)) => DataValue::Bool(s1 != s2),
-                (DataValue::Bool(b1), DataValue::Bool(b2)) => DataValue::Bool(b1 != b2),
-                (DataValue::Null, DataValue::Null) => DataValue::Bool(false),
-                //(QueryValue::List(a1), QueryValue::List(a2)) => QueryValue::Bool(a1 != a2),
-                _ => DataValue::Bool(false),
-            },
-            ast::BinaryExpression::Lt(e1, e2) => match (
-                self.evaluate_expression(context, e1)?,
-                self.evaluate_expression(context, e2)?,
-            ) {
-                (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Bool(n1 < n2),
-                (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Bool(n1 < n2),
-                (DataValue::Date(n1), DataValue::Date(n2)) => DataValue::Bool(n1 < n2),
-                _ => DataValue::Bool(false),
-            },
-            ast::BinaryExpression::Le(e1, e2) => match (
-                self.evaluate_expression(context, e1)?,
-                self.evaluate_expression(context, e2)?,
-            ) {
-                (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Bool(n1 <= n2),
-                (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Bool(n1 <= n2),
-                (DataValue::Date(n1), DataValue::Date(n2)) => DataValue::Bool(n1 <= n2),
-                _ => DataValue::Bool(false),
-            },
-            ast::BinaryExpression::Gt(e1, e2) => match (
-                self.evaluate_expression(context, e1)?,
-                self.evaluate_expression(context, e2)?,
-            ) {
-                (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Bool(n1 > n2),
-                (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Bool(n1 > n2),
-                (DataValue::Date(n1), DataValue::Date(n2)) => DataValue::Bool(n1 > n2),
-                _ => DataValue::Bool(false),
-            },
-            ast::BinaryExpression::Ge(e1, e2) => match (
-                self.evaluate_expression(context, e1)?,
-                self.evaluate_expression(context, e2)?,
-            ) {
-                (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Bool(n1 >= n2),
-                (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Bool(n1 >= n2),
-                (DataValue::Date(n1), DataValue::Date(n2)) => DataValue::Bool(n1 >= n2),
-                _ => DataValue::Bool(false),
-            },
+            ast::BinaryExpression::Eq(e1, e2) | ast::BinaryExpression::Ne(e1, e2) => {
+                let same = equal(
+                    &self.evaluate_expression(context, e1)?,
+                    &self.evaluate_expression(context, e2)?,
+                )?;
+                DataValue::Bool(if matches!(expression, ast::BinaryExpression::Eq(..)) {
+                    same
+                } else {
+                    !same
+                })
+            }
+            ast::BinaryExpression::Lt(e1, e2) => DataValue::Bool(
+                compare(
+                    &self.evaluate_expression(context, e1)?,
+                    &self.evaluate_expression(context, e2)?,
+                )?
+                .is_lt(),
+            ),
+            ast::BinaryExpression::Le(e1, e2) => DataValue::Bool(
+                compare(
+                    &self.evaluate_expression(context, e1)?,
+                    &self.evaluate_expression(context, e2)?,
+                )?
+                .is_le(),
+            ),
+            ast::BinaryExpression::Gt(e1, e2) => DataValue::Bool(
+                compare(
+                    &self.evaluate_expression(context, e1)?,
+                    &self.evaluate_expression(context, e2)?,
+                )?
+                .is_gt(),
+            ),
+            ast::BinaryExpression::Ge(e1, e2) => DataValue::Bool(
+                compare(
+                    &self.evaluate_expression(context, e1)?,
+                    &self.evaluate_expression(context, e2)?,
+                )?
+                .is_ge(),
+            ),
             ast::BinaryExpression::Add(e1, e2) => {
                 let n1 = self.evaluate_expression(context, e1)?;
                 let n2 = self.evaluate_expression(context, e2)?;
                 match (n1, n2) {
-                    (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 + n2),
+                    (DataValue::Int(n1), DataValue::Int(n2)) => {
+                        DataValue::Int(n1.checked_add(n2).ok_or_else(overflow)?)
+                    }
                     (DataValue::Money(n1), DataValue::Money(n2)) => {
                         DataValue::Money(add_amount(n1, n2)?)
                     }
@@ -346,7 +356,9 @@ impl ExpressionEvaluator {
                 let n1 = self.evaluate_expression(context, e1)?;
                 let n2 = self.evaluate_expression(context, e2)?;
                 match (n1, n2) {
-                    (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 - n2),
+                    (DataValue::Int(n1), DataValue::Int(n2)) => {
+                        DataValue::Int(n1.checked_sub(n2).ok_or_else(overflow)?)
+                    }
                     (DataValue::Money(n1), DataValue::Money(n2)) => {
                         DataValue::Money(add_amount(n1, -n2)?)
                     }
@@ -363,7 +375,9 @@ impl ExpressionEvaluator {
                 let n1 = self.evaluate_expression(context, e1)?;
                 let n2 = self.evaluate_expression(context, e2)?;
                 match (n1, n2) {
-                    (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 * n2),
+                    (DataValue::Int(n1), DataValue::Int(n2)) => {
+                        DataValue::Int(n1.checked_mul(n2).ok_or_else(overflow)?)
+                    }
                     (DataValue::Money(n1), DataValue::Money(n2)) => {
                         DataValue::Money(multiply_amount(n1, n2)?)
                     }
@@ -376,86 +390,60 @@ impl ExpressionEvaluator {
                     _ => DataValue::Null,
                 }
             }
-            ast::BinaryExpression::Divide(e1, e2) => {
+            ast::BinaryExpression::Divide(e1, e2) | ast::BinaryExpression::Modulo(e1, e2) => {
                 let n1 = self.evaluate_expression(context, e1)?;
                 let n2 = self.evaluate_expression(context, e2)?;
-                // Check for division by zero
-                match &n2 {
-                    DataValue::Int(v) if *v == 0 => return Err(EvaluationError::DivideByZero),
-                    DataValue::Money(v) if v.is_zero() => {
-                        return Err(EvaluationError::DivideByZero)
-                    }
-                    _ => {}
+                if numeric(&n2)?.is_zero() {
+                    return Err(EvaluationError::DivideByZero);
                 }
-                match (n1, n2) {
-                    (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 / n2),
-                    (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 / n2),
-                    (DataValue::Int(n1), DataValue::Money(n2)) => {
-                        DataValue::Money(Decimal::from(n1) / n2)
-                    }
-                    (DataValue::Money(n1), DataValue::Int(n2)) => {
-                        DataValue::Money(n1 / Decimal::from(n2))
-                    }
-                    _ => DataValue::Null,
+                let divide = matches!(expression, ast::BinaryExpression::Divide(..));
+                if let (DataValue::Int(a), DataValue::Int(b)) = (&n1, &n2) {
+                    let result = if divide {
+                        a.checked_div(*b)
+                    } else {
+                        a.checked_rem(*b)
+                    };
+                    DataValue::Int(result.ok_or_else(overflow)?)
+                } else {
+                    let (a, b) = (numeric(&n1)?, numeric(&n2)?);
+                    let result = if divide {
+                        a.checked_div(b)
+                    } else {
+                        a.checked_rem(b)
+                    };
+                    DataValue::Money(result.ok_or_else(overflow)?)
                 }
             }
             ast::BinaryExpression::In(e1, e2) => {
-                let e1 = self.evaluate_expression(context, e1)?;
-                match self.evaluate_expression(context, e2)? {
-                    DataValue::List(a) => DataValue::Bool(a.contains(&e1)),
-                    _ => return Err(EvaluationError::InvalidType),
-                }
-            }
-            ast::BinaryExpression::Modulo(e1, e2) => {
-                let n1 = self.evaluate_expression(context, e1)?;
-                let n2 = self.evaluate_expression(context, e2)?;
-                match &n2 {
-                    DataValue::Int(v) if *v == 0 => return Err(EvaluationError::DivideByZero),
-                    DataValue::Money(v) if v.is_zero() => {
-                        return Err(EvaluationError::DivideByZero)
+                let needle = self.evaluate_expression(context, e1)?;
+                let DataValue::List(items) = self.evaluate_expression(context, e2)? else {
+                    return Err(EvaluationError::InvalidType);
+                };
+                let mut found = false;
+                for item in items {
+                    if equal(&needle, &item)? {
+                        found = true;
+                        break;
                     }
-                    _ => {}
                 }
-                match (n1, n2) {
-                    (DataValue::Int(n1), DataValue::Int(n2)) => DataValue::Int(n1 % n2),
-                    (DataValue::Money(n1), DataValue::Money(n2)) => DataValue::Money(n1 % n2),
-                    (DataValue::Int(n1), DataValue::Money(n2)) => {
-                        DataValue::Money(Decimal::from(n1) % n2)
-                    }
-                    (DataValue::Money(n1), DataValue::Int(n2)) => {
-                        DataValue::Money(n1 % Decimal::from(n2))
-                    }
-                    _ => DataValue::Null,
-                }
+                DataValue::Bool(found)
             }
             ast::BinaryExpression::Exponent(e1, e2) => {
-                let n1 = self.evaluate_expression(context, e1)?;
-                let n2 = self.evaluate_expression(context, e2)?;
-                match (n1, n2) {
-                    (DataValue::Int(n1), DataValue::Int(n2)) => {
-                        if n2 >= 0 {
-                            DataValue::Int(n1.pow(n2 as u32))
-                        } else {
-                            // Use Decimal to avoid f64 precision loss
-                            Decimal::from(n1)
-                                .checked_powd(Decimal::from(n2))
-                                .map(DataValue::Money)
-                                .unwrap_or(DataValue::Null)
-                        }
+                let base = self.evaluate_expression(context, e1)?;
+                let exp = self.evaluate_expression(context, e2)?;
+                match (base, exp) {
+                    (DataValue::Int(a), DataValue::Int(b)) if b >= 0 => {
+                        let power = u32::try_from(b).map_err(|_| overflow())?;
+                        DataValue::Int(a.checked_pow(power).ok_or_else(overflow)?)
                     }
-                    (DataValue::Money(n1), DataValue::Int(n2)) => n1
-                        .checked_powd(Decimal::from(n2))
-                        .map(DataValue::Money)
-                        .unwrap_or(DataValue::Null),
-                    (DataValue::Int(n1), DataValue::Money(n2)) => Decimal::from(n1)
-                        .checked_powd(n2)
-                        .map(DataValue::Money)
-                        .unwrap_or(DataValue::Null),
-                    (DataValue::Money(n1), DataValue::Money(n2)) => n1
-                        .checked_powd(n2)
-                        .map(DataValue::Money)
-                        .unwrap_or(DataValue::Null),
-                    _ => DataValue::Null,
+                    (a, b) => {
+                        let base = numeric(&a)?;
+                        let exp = numeric(&b)?;
+                        if base.is_zero() && exp.is_sign_negative() && !exp.is_zero() {
+                            return Err(EvaluationError::DivideByZero);
+                        }
+                        DataValue::Money(base.checked_powd(exp).ok_or_else(overflow)?)
+                    }
                 }
             }
         };
@@ -518,7 +506,7 @@ impl ExpressionEvaluator {
             match match_ {
                 Some(ref match_) => {
                     let condition = self.evaluate_expression(context, &when.0)?;
-                    if condition == *match_ {
+                    if equal(&condition, match_)? {
                         return self.evaluate_expression(context, &when.1);
                     }
                 }
