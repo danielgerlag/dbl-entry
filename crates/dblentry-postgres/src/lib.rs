@@ -436,6 +436,17 @@ impl StorageBackend for PostgresStorage {
         // Also protect callers who continue a manual transaction after
         // a domain error (for example, a missing account on a later leg).
         let guard = TransactionGuard::begin(self)?;
+        // Use the script lock order before taking the sequence counter.
+        // Direct unit journals must serialize with dated sales and splits too.
+        if command.ledger_entries.iter().any(|leg| {
+            matches!(
+                leg,
+                LedgerEntryCommand::Debit { units: Some(_), .. }
+                    | LedgerEntryCommand::Credit { units: Some(_), .. }
+            )
+        }) {
+            self.prepare_script(&[entity_id])?;
+        }
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let jid = Uuid::new_v4().to_string();
@@ -1006,6 +1017,9 @@ impl StorageBackend for PostgresStorage {
                 self.deplete_lots_at(entity_id, account_id, date, units, method, dimensions)
             });
         }
+        // Take the entity lock in a separate statement. At READ COMMITTED
+        // a blocked lot query can otherwise see a newer row with stale history.
+        self.prepare_script(&[entity_id])?;
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
 
@@ -1053,6 +1067,7 @@ impl StorageBackend for PostgresStorage {
         let ratio = SplitRatio::new(new_units, old_units)?;
         let filters = dimension.cloned().into_iter().collect();
         self.standalone(|| {
+            self.prepare_script(&[entity_id])?;
             let conn = self.pool.checkout()?;
             let mut client = conn.borrow_mut();
             let lots =
@@ -1060,7 +1075,10 @@ impl StorageBackend for PostgresStorage {
             let mut ids = Vec::new();
             let mut units = Vec::new();
             let mut prices = Vec::new();
+            let mut costs = Vec::new();
             for (id, holding, price) in lots {
+                // Materialize legacy basis before rounding the new unit price.
+                costs.push(holding.total(price)?.to_string());
                 ids.push(id);
                 units.push(ratio.units(holding.units)?.to_string());
                 prices.push(ratio.price(price)?.to_string());
@@ -1068,10 +1086,10 @@ impl StorageBackend for PostgresStorage {
             inventory::remember(&mut client, &ids, date)?;
             client
                 .execute(
-                    "UPDATE lots SET units_remaining = v.units, cost_per_unit = v.price
-                 FROM unnest($1::bigint[], $2::text[], $3::text[]) AS v(id, units, price)
+                    "UPDATE lots SET units_remaining = v.units, cost_per_unit = v.price, remaining_cost = v.cost
+                 FROM unnest($1::bigint[], $2::text[], $3::text[], $4::text[]) AS v(id, units, price, cost)
                  WHERE lots.id = v.id",
-                    &[&ids, &units, &prices],
+                    &[&ids, &units, &prices, &costs],
                 )
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             Ok(())

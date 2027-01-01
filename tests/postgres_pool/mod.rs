@@ -300,3 +300,146 @@ fn overflowing_average_cost_releases_the_session_without_depleting() {
         .unwrap();
     assert_eq!(basis, Decimal::from(2));
 }
+
+#[test]
+#[ignore]
+fn dated_mutations_see_history_committed_while_waiting() {
+    use dblentry_core::{CreateJournalCommand, LedgerEntryCommand};
+    if !postgres_available() {
+        return;
+    }
+    let day = time::Date::from_calendar_date(2024, time::Month::February, 1).unwrap();
+    for operation in ["sale", "split", "credit"] {
+        let (db, mut client, entity) = seed_lots("3");
+        db.create_entity(&entity).unwrap();
+        for (name, rate) in [("fund", Some("Price")), ("cash", None)] {
+            db.create_account(
+                &entity,
+                &dblentry_core::AccountExpression {
+                    id: name.into(),
+                    account_type: dblentry_core::AccountType::Asset,
+                    unit_rate_id: rate.map(Into::into),
+                },
+            )
+            .unwrap();
+        }
+        // Simulate a March posting holding both the script lock and a lot
+        // lock. The February caller must read history after this commits.
+        let mut later = client.transaction().unwrap();
+        later
+            .query_one(
+                "SELECT id FROM entities WHERE id=$1 FOR NO KEY UPDATE",
+                &[&entity],
+            )
+            .unwrap();
+        later.execute("INSERT INTO lot_history (lot_id,changed_on,units_remaining,cost_per_unit,remaining_cost)
+            SELECT id,'2024-03-01',units_remaining,cost_per_unit,remaining_cost FROM lots
+            WHERE entity_id=$1 AND journal_id='earlier'",&[&entity]).unwrap();
+        later
+            .execute(
+                "UPDATE lots SET units_remaining='2' WHERE entity_id=$1 AND journal_id='earlier'",
+                &[&entity],
+            )
+            .unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| match operation {
+                "sale" => db
+                    .deplete_lots_at(
+                        &entity,
+                        "fund",
+                        Some(day),
+                        Decimal::ONE,
+                        &CostMethod::Fifo,
+                        &Default::default(),
+                    )
+                    .map(|_| ()),
+                "split" => db.split_lots_at(&entity, "fund", Some(day), 2.into(), 1.into(), None),
+                _ => db.create_journal(
+                    &entity,
+                    &CreateJournalCommand {
+                        date: day,
+                        description: "credit".into(),
+                        amount: 2.into(),
+                        dimensions: Default::default(),
+                        ledger_entries: vec![
+                            LedgerEntryCommand::Debit {
+                                account_id: "cash".into(),
+                                amount: 2.into(),
+                                units: None,
+                            },
+                            LedgerEntryCommand::Credit {
+                                account_id: "fund".into(),
+                                amount: 2.into(),
+                                units: Some(Decimal::ONE),
+                            },
+                        ],
+                    },
+                ),
+            });
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let waiting: bool = later
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                    WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    later.rollback().unwrap();
+                    panic!("{operation} did not wait");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            later.commit().unwrap();
+            let error = worker.join().unwrap().expect_err(operation);
+            assert!(
+                error.to_string().contains("backdate"),
+                "{operation}: {error}"
+            );
+        });
+        assert_eq!(
+            db.get_total_units_at(&entity, "fund", day, None).unwrap(),
+            4.into()
+        );
+        assert_eq!(db.get_total_units(&entity, "fund", None).unwrap(), 3.into());
+    }
+}
+
+#[test]
+#[ignore]
+fn postgres_split_preserves_legacy_basis() {
+    if !postgres_available() {
+        return;
+    }
+    let (db, mut client, entity) = seed_lots("1");
+    db.create_entity(&entity).unwrap();
+    client
+        .execute(
+            "UPDATE lots SET cost_per_unit='1' WHERE entity_id=$1 AND journal_id='earlier'",
+            &[&entity],
+        )
+        .unwrap();
+    let day = time::Date::from_calendar_date(2024, time::Month::January, 1).unwrap();
+    db.split_lots_at(&entity, "fund", Some(day), 3.into(), 1.into(), None)
+        .unwrap();
+    assert_eq!(
+        db.get_lots_at(&entity, "fund", day, None).unwrap()[0].total_cost,
+        Decimal::ONE
+    );
+    let basis = db
+        .deplete_lots_at(
+            &entity,
+            "fund",
+            Some(day),
+            3.into(),
+            &CostMethod::Fifo,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(basis, Decimal::ONE);
+}

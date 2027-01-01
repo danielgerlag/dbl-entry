@@ -1061,12 +1061,14 @@ impl StorageBackend for SqliteStorage {
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let lots = inventory::selected_lots(&tx, entity_id, account_id, date, &filters)?;
         for (id, holding, price) in lots {
+            // Materialize legacy basis before rounding the new unit price.
+            let cost = holding.total(price)?;
             let units = ratio.units(holding.units)?;
             let price = ratio.price(price)?;
             inventory::remember(&tx, id, date)?;
             tx.execute(
-                "UPDATE lots SET units_remaining=?1,cost_per_unit=?2 WHERE id=?3",
-                params![units.to_string(), price.to_string(), id],
+                "UPDATE lots SET units_remaining=?1,cost_per_unit=?2,remaining_cost=?3 WHERE id=?4",
+                params![units.to_string(), price.to_string(), cost.to_string(), id],
             )
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         }
@@ -1107,6 +1109,50 @@ impl StorageBackend for SqliteStorage {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn sqlite_split_preserves_legacy_basis() {
+        let store = SqliteStorage::new(":memory:").unwrap();
+        store
+            .create_account(
+                "default",
+                &AccountExpression {
+                    id: "fund".into(),
+                    account_type: AccountType::Asset,
+                    unit_rate_id: Some("Price".into()),
+                },
+            )
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO lots
+            (account_id,date,units_remaining,cost_per_unit,journal_id,entity_id)
+            VALUES ('fund','2024-01-01','1','1','old','default')",
+            )
+            .unwrap();
+        let day = Date::from_calendar_date(2024, Month::February, 1).unwrap();
+        store
+            .split_lots_at("default", "fund", Some(day), 3.into(), 1.into(), None)
+            .unwrap();
+        assert_eq!(
+            store.get_lots_at("default", "fund", day, None).unwrap()[0].total_cost,
+            Decimal::ONE
+        );
+        let basis = store
+            .deplete_lots_at(
+                "default",
+                "fund",
+                Some(day),
+                3.into(),
+                &CostMethod::Fifo,
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(basis, Decimal::ONE);
+    }
 
     #[test]
     fn upgrades_old_lots_without_rewriting_history() {
