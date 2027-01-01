@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Page } from '@playwright/test'
 
 test('query editor posts a deposit, shows a rejected journal and retains the balance', async ({ page }) => {
   await page.goto('/query')
@@ -147,4 +147,199 @@ test('rejected account creation keeps the dialog open for a corrected retry', as
   await expect(dialog).toBeHidden()
   await expect(page.getByText('Account created', { exact: true })).toBeVisible()
   await expect(page.getByRole('cell', { name: id + 'new', exact: true })).toBeVisible()
+})
+
+test('REST reports require a complete dimension filter', async ({ request }) => {
+  const id = 'scope' + Date.now()
+  const seed = await request.post('/fql', { data: `CREATE ACCOUNT @${id} ASSET; CREATE ACCOUNT @${id}Eq EQUITY;
+    CREATE JOURNAL 2024-01-01, 10, 'first' FOR Project='A' DEBIT @${id}, CREDIT @${id}Eq;
+    CREATE JOURNAL 2024-01-01, 20, 'second' FOR Project='B' DEBIT @${id}, CREDIT @${id}Eq;` })
+  expect((await seed.json()).success).toBe(true)
+  for (const route of ['balance?date=2024-12-31', 'statement?from=2024-01-01&to=2024-12-31']) {
+    const url = `/api/accounts/${id}/${route}`
+    for (const half of ['dimension_key=Project', 'dimension_value=A']) {
+      expect((await request.get(url + '&' + half)).status()).toBe(400)
+    }
+    const all = await (await request.get(url)).json()
+    const filtered = await (await request.get(url + '&dimension_key=Project&dimension_value=A')).json()
+    if (route.startsWith('balance')) {
+      expect(all.data.trim()).toBe('result: 30')
+      expect(filtered.data.trim()).toBe('result: 10')
+    } else {
+      expect(all.data).toContain('second')
+      expect(filtered.data).toContain('first')
+      expect(filtered.data).not.toContain('second')
+    }
+  }
+})
+
+// Gate a real request and wait for the browser to render its late response.
+async function delayFql(page: Page, fragment: string, path = '**/api/v1/fql') {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const matches = (body: string | null) => !!body?.includes(fragment)
+  const blocked = page.waitForRequest(req => matches(req.postData()))
+  await page.route(path, async route => {
+    if (matches(route.request().postData())) await gate
+    await route.continue()
+  })
+  return {
+    blocked,
+    async finish() {
+      const response = page.waitForResponse(res => matches(res.request().postData()))
+      release()
+      await (await response).body()
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      await page.unroute(path)
+    },
+  }
+}
+
+test('account and statement responses stay with the correct book and filter', async ({ page }) => {
+  const a = 'accounts' + Date.now()
+  const b = a + 'Other'
+  const seed = await page.request.post('/fql', { data: `CREATE ENTITY '${a}'; USE ENTITY '${a}';
+    CREATE ACCOUNT @first ASSET; CREATE ACCOUNT @second ASSET; CREATE ACCOUNT @equity EQUITY;
+    CREATE JOURNAL 2025-01-01, 98, 'first-only' DEBIT @first, CREDIT @equity;
+    CREATE JOURNAL 2025-01-01, 33, 'second-only' FOR Project='A' DEBIT @second, CREDIT @equity;
+    CREATE ENTITY '${b}'; USE ENTITY '${b}'; CREATE ACCOUNT @other ASSET;` })
+  expect((await seed.json()).success).toBe(true)
+  await page.clock.install({ time: new Date('2025-03-02T12:00:00Z') })
+  await page.goto('/accounts')
+  const entity = page.locator('.entity-selector select')
+  const cell = (name: string) => page.getByRole('cell', { name, exact: true })
+  const list = await delayFql(page, `'${a}'`)
+  await entity.selectOption(a)
+  await list.blocked
+  await entity.selectOption(b)
+  await expect(cell('other')).toBeVisible()
+  await list.finish()
+  await expect(cell('other')).toBeVisible()
+  await expect(cell('first')).toHaveCount(0)
+
+  // Keep the last successful list on a failed same-book refresh.
+  await page.route('**/api/v1/fql', route => route.abort(), { times: 1 })
+  await page.getByRole('button', { name: 'Refresh' }).click()
+  await expect(page.getByText('Failed to load accounts', { exact: true })).toBeVisible()
+  await expect(cell('other')).toBeVisible()
+
+  const create = await delayFql(page, 'CREATE ACCOUNT @late', '**/fql')
+  await page.getByRole('button', { name: 'Create Account' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Create Account' })
+  await dialog.getByPlaceholder('e.g. bank').fill('late')
+  const submit = dialog.getByRole('button', { name: 'Create', exact: true })
+  await submit.click()
+  await create.blocked
+  await expect(submit).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await entity.selectOption(a)
+  await cell('first').click()
+  const load = page.getByRole('button', { name: 'Load Statement' })
+  const stmt = await delayFql(page, 'statement(@first')
+  await load.click()
+  await stmt.blocked
+  await cell('second').click()
+  await stmt.finish()
+  await expect(cell('first-only')).toHaveCount(0)
+  await page.getByPlaceholder('e.g. Customer').fill('Project')
+  await expect(load).toBeDisabled()
+  await page.getByPlaceholder('e.g. Acme').fill('A')
+  const refresh = await delayFql(page, 'trial_balance(')
+  await page.getByRole('button', { name: 'Refresh' }).click()
+  await refresh.blocked
+  await load.click()
+  await expect(cell('second-only')).toBeVisible()
+  await refresh.finish()
+  await expect(cell('second-only')).toBeVisible()
+  await create.finish()
+  await expect(page.getByText('Account created', { exact: true })).toHaveCount(0)
+  await expect(cell('second-only')).toBeVisible()
+  await page.getByPlaceholder('e.g. Customer').clear()
+  await expect(cell('second-only')).toHaveCount(0)
+  await expect(load).toBeDisabled()
+
+  // A save that finishes after returning to its book still updates the list.
+  const returning = await delayFql(page, 'CREATE ACCOUNT @returning', '**/fql')
+  const open = page.getByRole('button', { name: 'Create Account' })
+  await open.click()
+  await dialog.getByPlaceholder('e.g. bank').fill('returning')
+  await submit.click()
+  await returning.blocked
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await entity.selectOption(b)
+  await expect(cell('other')).toBeVisible()
+  await entity.selectOption(a)
+  await expect(cell('second')).toBeVisible()
+  await expect(open).toBeDisabled()
+  await returning.finish()
+  await expect(cell('returning')).toBeVisible()
+  await expect(open).toBeEnabled()
+  await expect(page.getByText('Account created', { exact: true })).toHaveCount(0)
+  await cell('second').click()
+
+  // The statement will be empty, but its notification belongs to this view.
+  await page.getByPlaceholder('e.g. Customer').fill('Project')
+  await page.getByPlaceholder('e.g. Acme').fill('missing')
+  const empty = await delayFql(page, 'statement(@second')
+  await load.click()
+  await empty.blocked
+  await page.getByRole('link', { name: 'Rates' }).click()
+  await expect(page.getByRole('heading', { name: 'Rates', exact: true })).toBeVisible()
+  await empty.finish()
+  await expect(page.getByText('No transactions', { exact: true })).toHaveCount(0)
+})
+
+test('rate results clear on edits and ignore late responses after switching books', async ({ page }) => {
+  const a = 'rates' + Date.now()
+  const b = a + 'Other'
+  const seed = await page.request.post('/fql', { data: `CREATE ENTITY '${a}'; USE ENTITY '${a}';
+    CREATE RATE Eur; SET RATE Eur 0.8 2024-01-01; CREATE RATE Jpy; SET RATE Jpy 150 2024-01-01;
+    CREATE ENTITY '${b}'; USE ENTITY '${b}'; CREATE RATE Eur; SET RATE Eur 0.6 2024-01-01;` })
+  expect((await seed.json()).success).toBe(true)
+  await page.clock.install({ time: new Date('2025-03-02T12:00:00Z') })
+  await page.goto('/rates')
+  const entity = page.locator('.entity-selector select')
+  await entity.selectOption(a)
+  const id = page.getByPlaceholder('usd_eur', { exact: true })
+  const lookup = page.getByRole('button', { name: 'Look Up' })
+  const result = page.locator('.card').filter({ has: page.getByRole('heading', { name: 'Look Up Rate' }) }).locator('.card')
+  await id.fill('Eur')
+  await lookup.click()
+  await expect(result).toContainText('0.8')
+  await id.fill('Jpy')
+  await expect(result).toHaveCount(0)
+  await lookup.click()
+  await expect(result).toContainText('150')
+  const pending = await delayFql(page, `'${a}'`)
+  await id.fill('Eur')
+  await lookup.click()
+  await pending.blocked
+  await entity.selectOption(b)
+  await lookup.click()
+  await expect(result).toContainText('0.6')
+  await pending.finish()
+  await expect(result).toContainText('0.6')
+  await entity.selectOption(a)
+  await expect(result).toHaveCount(0)
+
+  const saving = await delayFql(page, 'SET RATE Eur', '**/fql')
+  await page.getByPlaceholder('prime', { exact: true }).fill('Eur')
+  await page.getByPlaceholder('0.05').fill('0.9')
+  const set = page.getByRole('button', { name: 'Set', exact: true })
+  await set.click()
+  await saving.blocked
+  await expect(set).toBeDisabled()
+  await entity.selectOption(b)
+  await lookup.click()
+  await expect(result).toContainText('0.6')
+  await saving.finish()
+  await expect(result).toContainText('0.6')
+  await expect(page.getByText('Rate updated', { exact: true })).toHaveCount(0)
+  await expect(set).toBeEnabled()
+  await page.getByPlaceholder('prime', { exact: true }).fill(' Eur ')
+  await set.click()
+  await expect(page.getByText('Rate updated', { exact: true })).toBeVisible()
+  await expect(result).toHaveCount(0)
+  await lookup.click()
+  await expect(result).toContainText('0.9')
 })

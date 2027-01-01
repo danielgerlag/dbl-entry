@@ -179,6 +179,7 @@ fn exercise(open: impl Fn() -> Arc<dyn StorageBackend>, durable: bool) {
             .await
             .unwrap();
         assert_eq!(current.get_ref().results[0].trim(), "amount: 10.03");
+        check_report_filters(&api, &entity).await;
     });
 }
 
@@ -205,5 +206,42 @@ fn grpc_postgres_reconnect() {
             || Arc::new(dblentry_postgres::PostgresStorage::new(&pg_connection_string()).unwrap()),
             true,
         );
+    }
+}
+
+async fn check_report_filters(api: &DblEntryService, entity: &str) {
+    // Only the 0.02 journal carries Desk=A. The unfiltered total includes the 10.01 deposit.
+    for (key, value, expected) in [
+        (Some("Desk"), None, None),
+        (None, Some("A"), None),
+        (Some("Desk"), Some("A"), Some(("0.02", 1))),
+        (None, None, Some(("10.03", 2))),
+    ] {
+        let balance = api
+            .get_balance(Request::new(pb::GetBalanceRequest {
+                entity_id: entity.into(),
+                account_id: "bank".into(),
+                date: "2024-01-01".into(),
+                dimension_key: key.map(Into::into),
+                dimension_value: value.map(Into::into),
+            }))
+            .await;
+        let statement = api
+            .get_statement(Request::new(pb::GetStatementRequest {
+                entity_id: entity.into(),
+                account_id: "bank".into(),
+                from_date: "2024-01-01".into(),
+                to_date: "2024-01-01".into(),
+                dimension_key: key.map(Into::into),
+                dimension_value: value.map(Into::into),
+            }))
+            .await;
+        if let Some((amount, count)) = expected {
+            assert_eq!(balance.unwrap().into_inner().balance, amount);
+            assert_eq!(statement.unwrap().into_inner().transactions.len(), count);
+        } else {
+            assert_eq!(balance.unwrap_err().code(), Code::InvalidArgument);
+            assert_eq!(statement.unwrap_err().code(), Code::InvalidArgument);
+        }
     }
 }

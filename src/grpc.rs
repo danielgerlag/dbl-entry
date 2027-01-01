@@ -327,13 +327,11 @@ impl DblEntry for DblEntryService {
     ) -> Result<Response<pb::GetBalanceResponse>, Status> {
         let req = request.into_inner();
         validate_identifier(&req.account_id, "account ID")?;
-        let dim = match (&req.dimension_key, &req.dimension_value) {
-            (Some(k), Some(v)) => {
-                validate_identifier(k, "dimension key")?;
-                format!(", {}='{}'", k, escape_fql(v))
-            }
-            _ => String::new(),
-        };
+        let dim = crate::api::report_dimension(
+            req.dimension_key.as_deref(),
+            req.dimension_value.as_deref(),
+        )
+        .map_err(Status::invalid_argument)?;
         let fql = format!(
             "GET balance(@{}, {}{}) AS result",
             req.account_id, req.date, dim
@@ -358,13 +356,11 @@ impl DblEntry for DblEntryService {
     ) -> Result<Response<pb::GetStatementResponse>, Status> {
         let req = request.into_inner();
         validate_identifier(&req.account_id, "account ID")?;
-        let dim = match (&req.dimension_key, &req.dimension_value) {
-            (Some(k), Some(v)) => {
-                validate_identifier(k, "dimension key")?;
-                format!(", {}='{}'", k, escape_fql(v))
-            }
-            _ => String::new(),
-        };
+        let dim = crate::api::report_dimension(
+            req.dimension_key.as_deref(),
+            req.dimension_value.as_deref(),
+        )
+        .map_err(Status::invalid_argument)?;
         let fql = format!(
             "GET statement(@{}, {}, {}{}) AS result",
             req.account_id, req.from_date, req.to_date, dim
