@@ -35,7 +35,7 @@
                 <Column field="account_id" header="Account" />
                 <Column field="balance" header="Balance" style="text-align: right; width: 180px">
                   <template #body="{ data }">
-                    <span :class="{ negative: parseFloat(data.balance) < 0 }">
+                    <span :class="{ negative: amount(data.balance) < 0n }">
                       {{ formatMoney(data.balance) }}
                     </span>
                   </template>
@@ -43,7 +43,7 @@
               </DataTable>
               <div class="subtotal-row">
                 <span>Total Assets</span>
-                <span>{{ formatMoney(totalAssets.toString()) }}</span>
+                <span>{{ formatMoney(totalAssets) }}</span>
               </div>
             </div>
 
@@ -54,7 +54,7 @@
                 <Column field="account_id" header="Account" />
                 <Column field="balance" header="Balance" style="text-align: right; width: 180px">
                   <template #body="{ data }">
-                    <span :class="{ negative: parseFloat(data.balance) < 0 }">
+                    <span :class="{ negative: amount(data.balance) < 0n }">
                       {{ formatMoney(data.balance) }}
                     </span>
                   </template>
@@ -62,7 +62,7 @@
               </DataTable>
               <div class="subtotal-row">
                 <span>Total Liabilities</span>
-                <span>{{ formatMoney(totalLiabilities.toString()) }}</span>
+                <span>{{ formatMoney(totalLiabilities) }}</span>
               </div>
             </div>
 
@@ -73,32 +73,32 @@
                 <Column field="account_id" header="Account" />
                 <Column field="balance" header="Balance" style="text-align: right; width: 180px">
                   <template #body="{ data }">
-                    <span :class="{ negative: parseFloat(data.balance) < 0 }">
+                    <span :class="{ negative: amount(data.balance) < 0n }">
                       {{ formatMoney(data.balance) }}
                     </span>
                   </template>
                 </Column>
               </DataTable>
-              <div class="retained-earnings-row" v-if="retainedEarnings !== 0">
+              <div class="retained-earnings-row" v-if="retainedEarnings !== 0n">
                 <span>Retained Earnings</span>
-                <span :class="{ negative: retainedEarnings < 0 }">
-                  {{ formatMoney(retainedEarnings.toString()) }}
+                <span :class="{ negative: retainedEarnings < 0n }">
+                  {{ formatMoney(retainedEarnings) }}
                 </span>
               </div>
               <div class="subtotal-row">
                 <span>Total Equity</span>
-                <span>{{ formatMoney(totalEquity.toString()) }}</span>
+                <span>{{ formatMoney(totalEquity) }}</span>
               </div>
             </div>
 
             <div class="report-grand-total">
               <div class="grand-total-row">
                 <span>Total Assets</span>
-                <span>{{ formatMoney(totalAssets.toString()) }}</span>
+                <span>{{ formatMoney(totalAssets) }}</span>
               </div>
               <div class="grand-total-row">
                 <span>Total Liabilities + Equity</span>
-                <span>{{ formatMoney((totalLiabilities + totalEquity).toString()) }}</span>
+                <span>{{ formatMoney(totalLiabilities + totalEquity) }}</span>
               </div>
             </div>
           </div>
@@ -122,7 +122,7 @@
                 <Column field="account_id" header="Account" />
                 <Column field="balance" header="Amount" style="text-align: right; width: 180px">
                   <template #body="{ data }">
-                    <span :class="{ negative: parseFloat(data.balance) < 0 }">
+                    <span :class="{ negative: amount(data.balance) < 0n }">
                       {{ formatMoney(data.balance) }}
                     </span>
                   </template>
@@ -130,7 +130,7 @@
               </DataTable>
               <div class="subtotal-row">
                 <span>Total Revenue</span>
-                <span>{{ formatMoney(totalRevenue.toString()) }}</span>
+                <span>{{ formatMoney(totalRevenue) }}</span>
               </div>
             </div>
 
@@ -141,7 +141,7 @@
                 <Column field="account_id" header="Account" />
                 <Column field="balance" header="Amount" style="text-align: right; width: 180px">
                   <template #body="{ data }">
-                    <span :class="{ negative: parseFloat(data.balance) < 0 }">
+                    <span :class="{ negative: amount(data.balance) < 0n }">
                       {{ formatMoney(data.balance) }}
                     </span>
                   </template>
@@ -149,14 +149,14 @@
               </DataTable>
               <div class="subtotal-row">
                 <span>Total Expenses</span>
-                <span>{{ formatMoney(totalExpenses.toString()) }}</span>
+                <span>{{ formatMoney(totalExpenses) }}</span>
               </div>
             </div>
 
             <div class="report-grand-total" v-if="netIncomeItem">
               <div class="grand-total-row">
                 <span>Net Income</span>
-                <span :class="{ negative: parseFloat(netIncomeItem.balance) < 0 }">
+                <span :class="{ negative: amount(netIncomeItem.balance) < 0n }">
                   {{ formatMoney(netIncomeItem.balance) }}
                 </span>
               </div>
@@ -169,6 +169,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatMoney, amount, sumAmounts } from '../lib/money'
 import { ref, computed, onMounted, watch } from 'vue'
 import { useEntityStore } from '../stores/entity'
 import { executeFqlV1, type TrialBalanceItemDto } from '../api/client'
@@ -192,14 +193,8 @@ function fmtDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
-function formatMoney(val: string): string {
-  if (!val) return ''
-  const n = parseFloat(val)
-  return isNaN(n) ? val : n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-}
-
-function sumBalances(items: TrialBalanceItemDto[]): number {
-  return items.reduce((sum, i) => sum + parseFloat(i.balance || '0'), 0)
+function sumBalances(items: TrialBalanceItemDto[]) {
+  return sumAmounts(items.map(i => i.balance))
 }
 
 // Balance Sheet computed
@@ -224,14 +219,19 @@ const totalRevenue = computed(() => sumBalances(revenue.value))
 const totalExpenses = computed(() => sumBalances(expenses.value))
 const hasIncomeStatementData = computed(() => isItems.value.length > 0)
 
+let latestRequest = 0
 async function fetchReport() {
+  const request = ++latestRequest
   loading.value = true
   error.value = ''
   try {
     const asOf = fmtDate(asOfDate.value)
     const from = fmtDate(fromDate.value)
-    const query = `GET trial_balance(${asOf}) AS bs, income_statement(${from}, ${asOf}) AS pnl`
+    const query = activeTab.value === 0
+      ? `GET trial_balance(${asOf}) AS bs`
+      : `GET income_statement(${from}, ${asOf}) AS pnl`
     const resp = await executeFqlV1(query, entityStore.activeEntity)
+    if (request !== latestRequest) return
     if (!resp.success) {
       error.value = resp.error || 'Failed to fetch report data'
       return
@@ -241,15 +241,15 @@ async function fetchReport() {
     const isVal = resp.results.find(r => r.name === 'pnl')?.value
     isItems.value = isVal?.type === 'trial_balance' ? isVal.value : []
   } catch (e: any) {
-    error.value = e.message || 'An error occurred'
+    if (request === latestRequest) error.value = e.message || 'An error occurred'
   } finally {
-    loading.value = false
+    if (request === latestRequest) loading.value = false
   }
 }
 
 onMounted(() => fetchReport())
 watch(() => entityStore.activeEntity, () => fetchReport())
-watch([asOfDate, fromDate], () => fetchReport())
+watch([asOfDate, fromDate, activeTab], () => fetchReport())
 </script>
 
 <style scoped>

@@ -55,6 +55,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatMoney, amount, sumAmounts } from '../lib/money'
 import { ref, computed, onMounted, watch } from 'vue'
 import { useDblEntryStore } from '../stores/dblentry'
 import { useEntityStore } from '../stores/entity'
@@ -67,12 +68,6 @@ const store = useDblEntryStore()
 const entityStore = useEntityStore()
 const dateModel = ref(new Date())
 
-function formatMoney(val: string) {
-  if (!val) return ''
-  const n = parseFloat(val)
-  return isNaN(n) ? val : n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-}
-
 function onDateChange() {
   if (dateModel.value) {
     const d = dateModel.value
@@ -81,31 +76,18 @@ function onDateChange() {
   }
 }
 
-const totalDebits = computed(() => {
-  return formatMoney(
-    store.trialBalance
-      .reduce((sum, i) => sum + parseFloat(i.debit || '0'), 0)
-      .toString()
-  )
-})
-
-const totalCredits = computed(() => {
-  return formatMoney(
-    store.trialBalance
-      .reduce((sum, i) => sum + parseFloat(i.credit || '0'), 0)
-      .toString()
-  )
-})
+const totalDebits = computed(() => formatMoney(sumAmounts(store.trialBalance.map(i => i.debit))))
+const totalCredits = computed(() => formatMoney(sumAmounts(store.trialBalance.map(i => i.credit))))
 
 const chartData = computed(() => {
-  const items = store.trialBalance.filter(
-    (i) => parseFloat(i.debit || '0') > 0 || parseFloat(i.credit || '0') > 0
-  )
+  const items = store.trialBalance.filter(i => amount(i.balance) > 0n)
+  const total = sumAmounts(items.map(i => i.balance))
   return {
-    labels: items.map((i) => i.account_id),
+    labels: items.map(i => i.account_id + ' ' + formatMoney(i.balance)),
     datasets: [
       {
-        data: items.map((i) => Math.abs(parseFloat(i.debit || '0') || parseFloat(i.credit || '0'))),
+        // Chart.js needs numeric geometry. Pass only relative weights, never money.
+        data: items.map(i => Number(amount(i.balance) * 1_000_000_000n / total)),
         backgroundColor: ['#38bdf8', '#f87171', '#34d399', '#fbbf24', '#a78bfa', '#fb923c', '#e879f9', '#22d3ee'],
       },
     ],
@@ -114,6 +96,7 @@ const chartData = computed(() => {
 
 const chartOptions = {
   plugins: {
+    tooltip: { callbacks: { label: (item: { label: string }) => item.label } },
     legend: { position: 'bottom' as const },
   },
 }

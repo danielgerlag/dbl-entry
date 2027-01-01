@@ -80,6 +80,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatMoney } from '../lib/money'
 import { ref, onMounted, watch } from 'vue'
 import { executeFql, executeFqlV1, getResultValue, escapeFql, type TrialBalanceItemDto, type StatementTxnDto } from '../api/client'
 import { useEntityStore } from '../stores/entity'
@@ -107,12 +108,6 @@ const stmtFrom = ref(new Date(new Date().getFullYear() - 2, 0, 1))
 const stmtTo = ref(new Date())
 const dimKey = ref('')
 const dimValue = ref('')
-
-function formatMoney(val: string) {
-  if (!val) return ''
-  const n = parseFloat(val)
-  return isNaN(n) ? val : n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-}
 
 function formatDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
