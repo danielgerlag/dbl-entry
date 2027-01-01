@@ -1041,9 +1041,6 @@ impl StatementExecutor {
             _ => return Err(EvaluationError::InvalidType),
         };
 
-        // Validate the aggregate proceeds even when several postings are needed.
-        multiply_amount(units, price)?;
-
         // Evaluate dimensions for the SELL
         let mut dim_map = BTreeMap::new();
         for (key, expr) in &sell.dimensions {
@@ -1053,75 +1050,19 @@ impl StatementExecutor {
             dim_map.insert(key.clone(), Arc::new(val));
         }
 
-        // Both destinations must accept money, even on a break-even sale
-        // that would otherwise omit the gain/loss leg.
-        for id in [&sell.proceeds_account, &sell.gain_loss_account] {
-            if self
-                .storage
-                .try_get_unit_rate_id(&context.entity_id, id)?
-                .is_some()
-            {
-                return Err(EvaluationError::InvalidArgument(format!(
-                    "SELL destination @{id} must not track units"
-                )));
-            }
-        }
-
-        let sale = self.storage.deplete_with_allocations(
-            &context.entity_id,
-            &sell.account,
-            Some(date),
+        let sale = dblentry_core::sale::SaleCommand {
+            account: &sell.account,
+            proceeds: &sell.proceeds_account,
+            gain_loss: &sell.gain_loss_account,
+            method: &sell.method,
             units,
-            &sell.method,
-            &dim_map,
-        )?;
-        // The filter selects lots. Post the cash, carrying cost and gain
-        // to the exact dimensions of each consumed group, including any
-        // additional dimensions the filter did not specify.
+            price,
+            date,
+            description,
+            dimensions: dim_map,
+        };
         let mut result = ExecutionResult::new();
-        for portion in sale.portions {
-            let proceeds = multiply_amount(portion.units, price)?;
-            let cost_basis = portion.cost;
-            let gain_or_loss = add_amount(proceeds, -cost_basis)?;
-
-            let mut entries = vec![
-                LedgerEntryCommand::Debit {
-                    account_id: sell.proceeds_account.clone(),
-                    amount: proceeds,
-                    units: None,
-                },
-                LedgerEntryCommand::SaleCredit {
-                    account_id: sell.account.clone(),
-                    amount: cost_basis,
-                },
-            ];
-
-            if gain_or_loss > dec!(0) {
-                entries.push(LedgerEntryCommand::Credit {
-                    account_id: sell.gain_loss_account.clone(),
-                    amount: gain_or_loss,
-                    units: None,
-                });
-            } else if gain_or_loss < dec!(0) {
-                entries.push(LedgerEntryCommand::Debit {
-                    account_id: sell.gain_loss_account.clone(),
-                    amount: gain_or_loss.abs(),
-                    units: None,
-                });
-            }
-
-            let command = CreateJournalCommand {
-                date,
-                description: description.clone(),
-                amount: proceeds,
-                dimensions: portion.dimensions,
-                ledger_entries: entries,
-            };
-
-            self.storage.create_journal(&context.entity_id, &command)?;
-
-            result.journals_created += 1;
-        }
+        result.journals_created = sale.execute(self.storage.as_ref(), &context.entity_id)?;
         Ok(result)
     }
 

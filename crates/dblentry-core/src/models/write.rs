@@ -30,8 +30,7 @@ impl CreateJournalCommand {
                 units: Some(_),
                 account_id,
                 ..
-            }
-            | LedgerEntryCommand::SaleCredit { account_id, .. } = leg
+            } = leg
             {
                 if !tracks_units(account_id)? {
                     return Err(crate::StorageError::Other(format!(
@@ -71,8 +70,7 @@ impl CreateJournalCommand {
                     has_debit = true;
                     (&mut debits, *amount)
                 }
-                LedgerEntryCommand::Credit { amount, .. }
-                | LedgerEntryCommand::SaleCredit { amount, .. } => {
+                LedgerEntryCommand::Credit { amount, .. } => {
                     has_credit = true;
                     (&mut credits, *amount)
                 }
@@ -102,11 +100,6 @@ impl CreateJournalCommand {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LedgerEntryCommand {
-    /// The carrying cost of a SELL allocation already depleted in this transaction.
-    SaleCredit {
-        account_id: Arc<str>,
-        amount: Decimal,
-    },
     Debit {
         account_id: Arc<str>,
         amount: Decimal,
@@ -148,9 +141,7 @@ pub enum LotAction {
 impl LedgerEntryCommand {
     pub fn account_id(&self) -> &Arc<str> {
         match self {
-            Self::Debit { account_id, .. }
-            | Self::Credit { account_id, .. }
-            | Self::SaleCredit { account_id, .. } => account_id,
+            Self::Debit { account_id, .. } | Self::Credit { account_id, .. } => account_id,
         }
     }
 
@@ -159,7 +150,7 @@ impl LedgerEntryCommand {
         use super::AccountType::*;
         let debit = match self {
             Self::Debit { amount, .. } => *amount,
-            Self::Credit { amount, .. } | Self::SaleCredit { amount, .. } => -*amount,
+            Self::Credit { amount, .. } => -*amount,
         };
         match account_type {
             Asset | Expense => debit,
@@ -169,36 +160,26 @@ impl LedgerEntryCommand {
 
     pub fn lot_action(&self) -> Result<Option<LotAction>, crate::StorageError> {
         use crate::StorageError;
-        // Called only for accounts with a linked unit rate. SELL has already
-        // removed its lots, so its carrying credit must not deplete them again.
-        let (units, amount, purchase) = match self {
-            Self::SaleCredit { .. } => return Ok(None),
-            Self::Debit { units, amount, .. } => (units, *amount, true),
-            Self::Credit { units, amount, .. } => (units, *amount, false),
+        let units = match self {
+            Self::Debit { units, .. } | Self::Credit { units, .. } => *units,
         };
-        let units = units.ok_or_else(|| {
-            StorageError::Other(format!(
-                "Unit account @{} requires a quantity",
-                self.account_id()
-            ))
-        })?;
+        let Some(units) = units else { return Ok(None) };
         if units <= Decimal::ZERO {
             return Err(StorageError::Other("Journal units must be positive".into()));
         }
-        Ok(Some(if purchase {
-            LotAction::Purchase {
+        Ok(Some(match self {
+            Self::Debit { amount, .. } => LotAction::Purchase {
                 units,
-                cost: amount,
+                cost: *amount,
                 price: amount
                     .checked_div(units)
                     .ok_or_else(|| StorageError::Other("invalid unit cost".into()))?,
-            }
-        } else {
-            LotAction::Deplete {
-                amount,
+            },
+            Self::Credit { amount, .. } => LotAction::Deplete {
+                amount: *amount,
                 units,
                 method: super::CostMethod::Fifo,
-            }
+            },
         }))
     }
 }

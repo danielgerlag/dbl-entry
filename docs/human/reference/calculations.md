@@ -43,6 +43,8 @@ Each dimension key may occur only once in a `FOR` clause. Repeated keys reject t
 
 Ordinary journal entries on a unit account require a quantity and price. Post fees to a separate expense account. Both `PROCEEDS` and `GAIN_LOSS` must name existing accounts without unit tracking. Only the generated carrying-cost credit from `SELL` uses the lots already removed by the sale.
 
+Rust storage adapters should implement `StorageBackend::post_journal`, call `posting.details(self)` and use `posting.lot_action(leg)` for each unit account. Ordinary callers continue to use `create_journal`. Use `SaleCommand::execute` for atomic depletion and carrying-cost postings.
+
 Unrealized gain uses the units and total remaining cost of the same open lots at the requested date and dimensions. This calculation also applies to credit-normal accounts and historical books with monetary adjustments.
 
 Acquisitions and removals use positive quantities. Match the entity, account and requested dimensions first. A parent path includes its descendants. Exclude future acquisitions. FIFO uses acquisition date then insertion order for ties. LIFO reverses both. A sale cannot exceed matching holdings.

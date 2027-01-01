@@ -8,6 +8,7 @@ pub mod depletion;
 pub mod dimensions;
 pub mod models;
 pub mod receipts;
+pub mod sale;
 pub mod storage;
 pub mod transactions;
 
