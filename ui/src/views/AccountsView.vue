@@ -6,12 +6,12 @@
 
     <div class="card">
       <div class="toolbar">
-        <Button label="Create Account" icon="pi pi-plus" @click="showCreate = true" />
+        <Button :disabled="creating" label="Create Account" icon="pi pi-plus" @click="showCreate = true" />
         <Button label="Refresh" icon="pi pi-refresh" severity="secondary" @click="loadAccounts" />
       </div>
 
       <DataTable :value="accounts" stripedRows size="small" :loading="loading"
-                 selectionMode="single" v-model:selection="selectedAccount">
+                 dataKey="account_id" selectionMode="single" v-model:selection="selectedAccount">
         <template #empty>
           <div class="empty-state">{{ loadFailed ? 'Could not load accounts.' : 'No accounts found. Create one to get started.' }}</div>
         </template>
@@ -67,15 +67,15 @@
     <Dialog v-model:visible="showCreate" header="Create Account" :modal="true" :style="{ width: '400px' }">
       <div class="form-field" style="margin-bottom: 0.75rem;">
         <label>Account ID</label>
-        <InputText v-model="newId" placeholder="e.g. bank" />
+        <InputText :disabled="creating" v-model="newId" placeholder="e.g. bank" />
       </div>
       <div class="form-field" style="margin-bottom: 0.75rem;">
         <label>Account Type</label>
-        <Select v-model="newType" :options="accountTypes" placeholder="Select type" />
+        <Select :disabled="creating" v-model="newType" :options="accountTypes" placeholder="Select type" />
       </div>
       <template #footer>
         <Button label="Cancel" severity="secondary" @click="showCreate = false" />
-        <Button label="Create" icon="pi pi-check" @click="doCreate" />
+        <Button :disabled="creating" label="Create" icon="pi pi-check" @click="doCreate" />
       </template>
     </Dialog>
   </div>
@@ -103,6 +103,7 @@ const selectedAccount = ref<TrialBalanceItemDto | null>(null)
 const statement = ref<StatementTxnDto[]>([])
 const stmtLoading = ref(false)
 const showCreate = ref(false)
+const creating = ref(false)
 const newId = ref('')
 const newType = ref('ASSET')
 const accountTypes = ['ASSET', 'LIABILITY', 'EQUITY', 'INCOME', 'EXPENSE']
@@ -124,7 +125,7 @@ const validFilter = computed(() =>
   (/^[A-Za-z][A-Za-z0-9_]*$/.test(dimKey.value) && !!dimValue.value))
 const canLoadStatement = computed(() => validFilter.value && !!stmtFrom.value && !!stmtTo.value)
 
-watch([selectedAccount, stmtFrom, stmtTo, dimKey, dimValue], () => {
+watch([() => selectedAccount.value?.account_id, stmtFrom, stmtTo, dimKey, dimValue], () => {
   ++statementRequest
   statement.value = []
   stmtLoading.value = false
@@ -141,8 +142,9 @@ async function loadAccounts() {
     const tbVal = getResultValue(resp, 'tb')
     if (tbVal?.type !== 'trial_balance') throw new Error('Missing trial balance')
     loadFailed.value = false
+    const selectedId = selectedAccount.value?.account_id
     accounts.value = tbVal.value
-    selectedAccount.value = null
+    selectedAccount.value = accounts.value.find(row => row.account_id === selectedId) ?? null
   } catch (e: any) {
     if (request !== accountsRequest) return
     loadFailed.value = true
@@ -189,7 +191,8 @@ async function loadStatement() {
 async function doCreate() {
   const id = newId.value
   const type = newType.value
-  if (!id) return
+  if (!id || creating.value) return
+  creating.value = true
   const request = ++createRequest
   try {
     const response = await executeFql(`CREATE ACCOUNT @${id} ${type};`, entityStore.activeEntity)
@@ -198,15 +201,18 @@ async function doCreate() {
     toast.add({ severity: 'success', summary: 'Account created', detail: `@${id} (${type})`, life: 3000 })
     showCreate.value = false
     newId.value = ''
-    await loadAccounts()
+    void loadAccounts()
   } catch (e: any) {
     if (request !== createRequest) return
     toast.add({ severity: 'error', summary: 'Error', detail: e.message, life: 5000 })
+  } finally {
+    if (request === createRequest) creating.value = false
   }
 }
 
 function invalidateRequests() {
   ++createRequest
+  creating.value = false
   ++accountsRequest
   ++statementRequest
 }
