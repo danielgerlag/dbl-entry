@@ -5,6 +5,8 @@ use peg::{error::ParseError, str::LineCol};
 use std::collections::BTreeMap;
 use time::{Date, Month};
 
+type Comparison = fn(Expression, Expression) -> Expression;
+
 peg::parser! {
     grammar fql() for str {
         use std::sync::Arc;
@@ -145,13 +147,24 @@ peg::parser! {
         rule percentage() -> Literal
             = p:$("-"? num()+ ("." num()+)?) "%" { Literal::Percentage(Arc::from(p)) }
 
-        // AND and OR can themselves be modulo operands. Only take them as
-        // operators when a right operand starts here. Match the first token
-        // rather than recursively parsing the rest of a Boolean chain.
+        rule comparison() -> Comparison
+            = "=" { BinaryExpression::eq }
+            / ("<>" / "!=") { BinaryExpression::ne }
+            / "<=" { BinaryExpression::le }
+            / ">=" { BinaryExpression::ge }
+            / "<" { BinaryExpression::lt }
+            / ">" { BinaryExpression::gt }
+
+        // A keyword-named remainder operand can also end the right side of
+        // a comparison (0 < 17% or AS ok). Require another operand after
+        // the connective. A bare negative number is subtraction, while a
+        // negative comparison can start the next Boolean condition.
         rule logical_operand()
             = !(kw_as() __+ ident() __* ("," / ";" / ![_]))
+              !((kw_end() / kw_then() / kw_else() / kw_when()) !alpha_num() !(__* comparison()))
               !(kw_in() __* "[" / kw_is() __+ (kw_not() __+)? kw_null() !alpha_num())
-              (alpha() / "-"? num() / "'" / "@" / "$" / "(" / "[")
+              (alpha() / num() / "'" / "@" / "$" / "(" / "["
+               / "-" num()+ ("." num()+)? "%"? __* (comparison() / kw_in() / kw_is() / "+" / "-" / "*" / "/" / "^" / "%"))
 
         // Adjacent identifiers are operands (17%end). Whitespace alone
         // does not end an expression: recognize the following clause too.
@@ -159,7 +172,6 @@ peg::parser! {
             = __* ("," / ";" / ")" / "]" / "=" / "<" / ">" / "!=" / ![_])
             / __+ (kw_as() __+ ident()
                  / kw_in() __* "["
-                 / (kw_and() / kw_or()) !alpha_num() __* logical_operand()
                  / (kw_debit() / kw_credit() / kw_proceeds()) __+ "@"
                  / kw_method() __+ cost_method()
                  / kw_description() __+
@@ -212,12 +224,13 @@ peg::parser! {
                 --
                 kw_not() _* c:(@) { UnaryExpression::not(c) }
                 --
-                a:(@) __* "="  __* b:@ { BinaryExpression::eq(a, b) }
-                a:(@) __* ("<>" / "!=") __* b:@ { BinaryExpression::ne(a, b) }
-                a:(@) __* "<"  __* b:@ { BinaryExpression::lt(a, b) }
-                a:(@) __* "<=" __* b:@ { BinaryExpression::le(a, b) }
-                a:(@) __* ">"  __* b:@ { BinaryExpression::gt(a, b) }
-                a:(@) __* ">=" __* b:@ { BinaryExpression::ge(a, b) }
+                // A percentage ending a comparison can precede AND or OR.
+                // Outside a comparison those names remain modulo operands,
+                // including before subtraction or a CASE terminator.
+                a:(@) __* op:comparison() __* p:percentage() &(__+ (kw_and() / kw_or()) !alpha_num() __* logical_operand()) {
+                    op(a, UnaryExpression::literal(p))
+                }
+                a:(@) __* op:comparison() __* b:@ { op(a, b) }
                 a:(@) __* kw_in() __* b:@ { BinaryExpression::in_(a, b) }
                 --
                 a:(@) __* "+" __* b:@ { BinaryExpression::add(a, b) }

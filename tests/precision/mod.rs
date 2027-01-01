@@ -654,7 +654,14 @@ backend_test!(
                  17% or > 0 AS positive, 17% and * 2 AS doubled,
                  17% or AS named, 17%and AS compact,
                  30% > 10% AND as > 0 AS keyword,
-                 17% or IN [2] AS member;",
+                 17% or IN [2] AS member,
+                 17% or -2 AS diff, 17% and -2 AS other,
+                 0 < 17% or AS compared, 0 = 17% and -2 AS subtracted,
+                 CASE WHEN 0 < 17% or THEN 1 ELSE 0 END AS matched,
+                 CASE WHEN TRUE THEN 17% or END AS branch,
+                 CASE WHEN FALSE THEN 0 ELSE 17% and END AS alternate,
+                 30% > 10% AND -2 < 0 AS negative,
+                 30% < 10% OR -2% <= -1% AS negative_pct;",
         );
         let vars = &rows[0].variables;
         for (name, want) in [
@@ -670,7 +677,16 @@ backend_test!(
             assert_eq!(vars[id], DataValue::Int(2), "{id}");
         }
         assert_eq!(vars["doubled"], DataValue::Int(4));
-        for id in ["positive", "keyword", "member"] {
+        assert_eq!(vars["compared"], DataValue::Bool(true));
+        assert_eq!(vars["subtracted"], DataValue::Bool(true));
+        assert_eq!(vars["matched"], DataValue::Int(1));
+        for id in ["diff", "other"] {
+            assert_eq!(vars[id], DataValue::Int(0), "{id}");
+        }
+        for id in ["branch", "alternate"] {
+            assert_eq!(vars[id], DataValue::Int(2), "{id}");
+        }
+        for id in ["positive", "keyword", "member", "negative", "negative_pct"] {
             assert_eq!(vars[id], DataValue::Bool(true), "{id}");
         }
     }
