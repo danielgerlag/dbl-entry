@@ -483,3 +483,82 @@ backend_test!(
         );
     }
 );
+
+backend_test!(
+    reversed_statement_and_final_calendar_period,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, BOOK);
+        let invalid = lexer::parse(
+            "CREATE JOURNAL 2024-01-01, 1, 'rollback' DEBIT @cash, CREDIT @income;
+            GET statement(@cash,2024-01-02,2024-01-01) AS bad;",
+        )
+        .unwrap();
+        let err = exec.execute_script(ctx, &invalid).unwrap_err();
+        assert!(
+            err.to_string().contains("statement end precedes start"),
+            "{err}"
+        );
+        for frequency in ["MONTHLY", "QUARTERLY", "YEARLY"] {
+            let rows = run_batch(
+                exec,
+                ctx,
+                &format!(
+                    "DISTRIBUTE 40 FROM 9999-12-01 TO 9999-12-31 PERIOD {frequency}
+                DESCRIPTION 'last' DEBIT @cash, CREDIT @income;"
+                ),
+            );
+            assert_eq!(rows[0].journals_created, 1);
+        }
+        let r = run_batch(
+            exec,
+            ctx,
+            "GET balance(@cash,9999-12-30) AS before,
+            balance(@cash,9999-12-31) AS after,
+            statement(@cash,9999-12-31,9999-12-31) AS final_day;",
+        );
+        let vars = &r[0].variables;
+        assert_money(&vars["before"], "0", "rollback and date");
+        assert_money(&vars["after"], "120", "final day");
+        assert!(matches!(&vars["final_day"],DataValue::Statement(items) if items.len()==3));
+    }
+);
+
+backend_test!(
+    percentage_splits_preserve_binary_modulo,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, &format!("{BOOK} CREATE ACCOUNT @other INCOME;"));
+        for (first, second, day, a, b) in [
+            ("70%", "30%", 1, "700", "300"),
+            ("12.5%", "87.5%", 2, "825", "1175"),
+        ] {
+            let rows = run_batch(
+                exec,
+                ctx,
+                &format!(
+                    "CREATE JOURNAL 2024-03-0{day}, 1000, 'split'
+                DEBIT @cash, CREDIT @income {first}, CREDIT @other {second};
+                GET balance(@income,2024-03-0{day}) AS a, balance(@other,2024-03-0{day}) AS b;"
+                ),
+            );
+            let vars = &rows.last().unwrap().variables;
+            assert_money(&vars["a"], a, "income");
+            assert_money(&vars["b"], b, "other");
+        }
+        let rows = run_batch(
+            exec,
+            ctx,
+            "CREATE RATE Tax; SET RATE Tax 7.5% 2024-01-01;
+            GET 17%5 AS compact, 17 % 5 AS spaced, 17%(2+3) AS nested, 17.5%5 AS decimal_mod,
+            fx_rate('Tax',2024-01-01) AS tax, 25% AS fraction;",
+        );
+        let vars = &rows.last().unwrap().variables;
+        for name in ["compact", "spaced", "nested"] {
+            assert_eq!(vars[name], DataValue::Int(2));
+        }
+        assert_money(&vars["decimal_mod"], "2.5", "decimal modulo");
+        assert_money(&vars["tax"], "0.075", "rate");
+        assert_eq!(vars["fraction"], DataValue::Percentage(Decimal::new(25, 2)));
+        let invalid = lexer::parse("GET 0.0000000000000000000000000001% AS tiny;").unwrap();
+        assert!(exec.execute_script(ctx, &invalid).is_err());
+    }
+);

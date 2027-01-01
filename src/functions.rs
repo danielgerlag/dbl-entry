@@ -115,6 +115,11 @@ impl ScalarFunction for Statement {
             _ => return Err(EvaluationError::InvalidArgument("to".to_string())),
         };
 
+        if to < from {
+            return Err(EvaluationError::InvalidArgument(
+                "statement end precedes start".into(),
+            ));
+        }
         let dimension = extract_dimension_arg(&args, 3)?;
 
         let result = self.storage.get_statement(

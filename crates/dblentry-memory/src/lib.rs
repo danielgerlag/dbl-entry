@@ -349,6 +349,7 @@ impl StorageBackend for InMemoryStorage {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
+        dblentry_core::storage::validate_statement_range(from, to)?;
         if let Some((_, value)) = dimension {
             dblentry_core::dimensions::encode(value)?;
         }

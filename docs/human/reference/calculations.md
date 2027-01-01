@@ -50,3 +50,9 @@ The shared examples in `tests/periods`, `tests/lot_costs` and `tests/inventory` 
 ## Generated journal totals
 
 For each `ACCRUE` and `DISTRIBUTE` posting, both debit and credit totals must equal the calculated interest or installment. Explicit splits are valid when they add up to that amount. A mismatch rejects the whole script. Ordinary compound journals continue to require equal debits and credits.
+
+## Percentages and period endpoints
+
+A percentage literal at the end of a journal leg uses the journal amount as its base. For example, on a 1,000 journal, `70%` and `30%` post 700 and 300. A rate of `12.5%` is stored as 0.125. Normalization must fit the decimal precision exactly. Between two operands, `%` remains the remainder operator, so `17%5` returns 2.
+
+Statement dates are inclusive. The end must be on or after the start. Monthly, quarterly and yearly distributions support the last representable day, 9999-12-31.

@@ -693,6 +693,7 @@ impl StorageBackend for PostgresStorage {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
+        dblentry_core::storage::validate_statement_range(from, to)?;
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
 

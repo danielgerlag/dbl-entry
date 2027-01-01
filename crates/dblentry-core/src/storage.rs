@@ -40,6 +40,20 @@ pub enum StorageError {
     DuplicateAccount(String),
 }
 
+/// A reversed range or two identical excluded bounds would panic in BTreeMap.
+pub fn validate_statement_range(from: Bound<Date>, to: Bound<Date>) -> Result<(), StorageError> {
+    use Bound::*;
+    let invalid = match (from, to) {
+        (Unbounded, _) | (_, Unbounded) => false,
+        (Excluded(a), Excluded(b)) => a >= b,
+        (Included(a) | Excluded(a), Included(b) | Excluded(b)) => a > b,
+    };
+    if invalid {
+        return Err(StorageError::Other("invalid statement date range".into()));
+    }
+    Ok(())
+}
+
 pub type TransactionId = u64;
 
 /// Net changes per exact dimension value. The first day includes the opening balance.

@@ -229,6 +229,7 @@ impl ExpressionEvaluator {
                 ast::Literal::Account(a) => DataValue::AccountId(a.clone()),
                 ast::Literal::Percentage(p) => DataValue::Percentage(
                     decimal_value(p)
+                        .and_then(|value| multiply_amount(value, Decimal::new(1, 2)))
                         .map_err(|e| EvaluationError::InvalidArgument(e.to_string()))?,
                 ),
             },

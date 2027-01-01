@@ -139,14 +139,19 @@ peg::parser! {
 
         // e.g. 'TRUE', '42', 'hello world'
         rule literal() -> Literal
-            = r:real() { Literal::Real(r) }
+            // Only consume a suffix at an expression boundary. In particular
+            // 17%5, 17% $divisor and 17%(2+3) still use binary modulo.
+            = p:$("-"? num()+ ("." num()+)?) "%"
+              &(__* ("," / ";" / ")" / "]" / ![_] / kw_as() !alpha_num()
+                   / kw_then() !alpha_num() / kw_else() !alpha_num() / kw_end() !alpha_num()
+                   / kw_when() !alpha_num() / date()))
+              { Literal::Percentage(Arc::from(p)) }
+            / r:real() { Literal::Real(r) }
             / d:date() { Literal::Date(d) }
             / i:integer() { Literal::Integer(i) }
             / b:boolean() { Literal::Boolean(b) }
             / t:text() { Literal::Text(t) }
             / a:account_id() { Literal::Account(a) }
-            / pr:real() "%" { Literal::Percentage(pr) }
-            / pi:$("-"? num()+) "%" { Literal::Percentage(Arc::from(pi)) }
             / kw_null() { Literal::Null }
 
 
