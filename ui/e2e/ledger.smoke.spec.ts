@@ -174,12 +174,12 @@ test('REST reports require a complete dimension filter', async ({ request }) => 
 })
 
 // Gate a real request and wait for the browser to render its late response.
-async function delayFql(page: Page, fragment: string) {
+async function delayFql(page: Page, fragment: string, path = '**/api/v1/fql') {
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   const matches = (body: string | null) => !!body?.includes(fragment)
   const blocked = page.waitForRequest(req => matches(req.postData()))
-  await page.route('**/api/v1/fql', async route => {
+  await page.route(path, async route => {
     if (matches(route.request().postData())) await gate
     await route.continue()
   })
@@ -188,9 +188,9 @@ async function delayFql(page: Page, fragment: string) {
     async finish() {
       const response = page.waitForResponse(res => matches(res.request().postData()))
       release()
-      await (await response).finished()
-      await page.waitForLoadState('networkidle')
-      await page.unroute('**/api/v1/fql')
+      await (await response).body()
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      await page.unroute(path)
     },
   }
 }
@@ -233,6 +233,17 @@ test('account and statement responses stay with the correct book and filter', as
   await page.getByPlaceholder('e.g. Customer').clear()
   await expect(cell('second-only')).toHaveCount(0)
   await expect(load).toBeDisabled()
+
+  // The statement will be empty, but its notification belongs to this view.
+  await page.getByPlaceholder('e.g. Customer').fill('Project')
+  await page.getByPlaceholder('e.g. Acme').fill('missing')
+  const empty = await delayFql(page, 'statement(@second')
+  await load.click()
+  await empty.blocked
+  await page.getByRole('link', { name: 'Rates' }).click()
+  await expect(page.getByRole('heading', { name: 'Rates', exact: true })).toBeVisible()
+  await empty.finish()
+  await expect(page.getByText('No transactions', { exact: true })).toHaveCount(0)
 })
 
 test('rate results clear on edits and ignore late responses after switching books', async ({ page }) => {
@@ -267,4 +278,16 @@ test('rate results clear on edits and ignore late responses after switching book
   await expect(result).toContainText('0.6')
   await entity.selectOption(a)
   await expect(result).toHaveCount(0)
+
+  const saving = await delayFql(page, 'SET RATE Eur', '**/fql')
+  await page.getByPlaceholder('prime', { exact: true }).fill('Eur')
+  await page.getByPlaceholder('0.05').fill('0.9')
+  await page.getByRole('button', { name: 'Set', exact: true }).click()
+  await saving.blocked
+  await entity.selectOption(b)
+  await lookup.click()
+  await expect(result).toContainText('0.6')
+  await saving.finish()
+  await expect(result).toContainText('0.6')
+  await expect(page.getByText('Rate updated', { exact: true })).toHaveCount(0)
 })

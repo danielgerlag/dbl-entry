@@ -63,7 +63,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { executeFql, executeFqlV1, errorMessage, getResultValue, escapeFql } from '../api/client'
 import { useEntityStore } from '../stores/entity'
 import Button from 'primevue/button'
@@ -84,39 +84,65 @@ const lookupDate = ref(new Date())
 const lookupResult = ref<string | null>(null)
 
 let lookupRequest = 0
+let saveRequest = 0
+let createRequest = 0
 
 function clearLookup() {
   ++lookupRequest
   lookupResult.value = null
 }
 
-watch([lookupId, lookupDate, () => entityStore.activeEntity], clearLookup, { flush: 'sync' })
+function resetRequests() {
+  clearLookup()
+  ++saveRequest
+  ++createRequest
+  setMsg.value = ''
+  createMsg.value = ''
+}
+
+watch([lookupId, lookupDate], clearLookup, { flush: 'sync' })
+watch(() => entityStore.activeEntity, resetRequests, { flush: 'sync' })
+onBeforeUnmount(resetRequests)
 
 function formatDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 async function doCreateRate() {
-  if (!newRateId.value) return
+  const id = newRateId.value
+  if (!id) return
+  const request = ++createRequest
   try {
-    const resp = await executeFql(`CREATE RATE ${newRateId.value};`, entityStore.activeEntity)
-    createMsg.value = resp.success ? `✓ Rate "${newRateId.value}" created` : resp.error || 'Error'
-    if (resp.success) toast.add({ severity: 'success', summary: 'Rate created', detail: newRateId.value, life: 3000 })
+    const resp = await executeFql(`CREATE RATE ${id};`, entityStore.activeEntity)
+    if (request !== createRequest) return
+    createMsg.value = resp.success ? `✓ Rate "${id}" created` : resp.error || 'Error'
+    if (resp.success) toast.add({ severity: 'success', summary: 'Rate created', detail: id, life: 3000 })
   } catch (e: any) {
+    if (request !== createRequest) return
     createMsg.value = e.message
     toast.add({ severity: 'error', summary: 'Failed to create rate', detail: e.message, life: 5000 })
   }
 }
 
 async function doSetRate() {
-  if (!setRateId.value || !setRateValue.value) return
+  const entity = entityStore.activeEntity
+  const id = setRateId.value
+  const value = setRateValue.value
+  if (!id || !value || !setRateDate.value) return
   const date = formatDate(setRateDate.value)
+  const request = ++saveRequest
   try {
-    const resp = await executeFql(`SET RATE ${setRateId.value} ${setRateValue.value} ${date};`, entityStore.activeEntity)
-    setMsg.value = resp.success ? `✓ Rate set: ${setRateId.value} = ${setRateValue.value} on ${date}` : resp.error || 'Error'
-    if (resp.success) clearLookup()
-    if (resp.success) toast.add({ severity: 'success', summary: 'Rate updated', detail: `${setRateId.value} = ${setRateValue.value}`, life: 3000 })
+    const resp = await executeFql(`SET RATE ${id} ${value} ${date};`, entity)
+    // A completed save can affect a current lookup even if a newer save was submitted.
+    if (resp.success && entityStore.activeEntity === entity && lookupId.value === id &&
+        lookupDate.value && formatDate(lookupDate.value) >= date) {
+      clearLookup()
+    }
+    if (request !== saveRequest) return
+    setMsg.value = resp.success ? `✓ Rate set: ${id} = ${value} on ${date}` : resp.error || 'Error'
+    if (resp.success) toast.add({ severity: 'success', summary: 'Rate updated', detail: `${id} = ${value}`, life: 3000 })
   } catch (e: any) {
+    if (request !== saveRequest) return
     setMsg.value = e.message
     toast.add({ severity: 'error', summary: 'Failed to set rate', detail: e.message, life: 5000 })
   }

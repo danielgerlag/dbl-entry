@@ -83,7 +83,7 @@
 
 <script setup lang="ts">
 import { formatMoney } from '../lib/money'
-import { computed, ref, onMounted, watch } from 'vue'
+import { computed, ref, onBeforeUnmount, onMounted, watch } from 'vue'
 import { executeFql, executeFqlV1, errorMessage, getResultValue, escapeFql, type TrialBalanceItemDto, type StatementTxnDto } from '../api/client'
 import { useEntityStore } from '../stores/entity'
 import DataTable from 'primevue/datatable'
@@ -199,6 +199,10 @@ async function doCreate() {
   }
 }
 
+onBeforeUnmount(() => {
+  ++accountsRequest
+  ++statementRequest
+})
 onMounted(loadAccounts)
 watch(() => entityStore.activeEntity, loadAccounts, { flush: 'sync' })
 </script>
