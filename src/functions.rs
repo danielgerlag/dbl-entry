@@ -136,7 +136,7 @@ impl ScalarFunction for TrialBalance {
             _ => return Err(EvaluationError::InvalidArgument("date".to_string())),
         };
 
-        let accounts = self.storage.list_accounts(context.get_entity_id());
+        let accounts = self.storage.try_list_accounts(context.get_entity_id())?;
         let mut result = Vec::new();
         for (account_id, account_type) in accounts {
             let balance = self.storage.get_balance(
@@ -184,7 +184,7 @@ impl ScalarFunction for IncomeStatement {
             _ => return Err(EvaluationError::InvalidArgument("to_date".to_string())),
         };
 
-        let accounts = self.storage.list_accounts(context.get_entity_id());
+        let accounts = self.storage.try_list_accounts(context.get_entity_id())?;
         let mut total_income = Decimal::ZERO;
         let mut total_expenses = Decimal::ZERO;
         let mut items = Vec::new();
@@ -247,7 +247,10 @@ impl ScalarFunction for AccountCount {
         context: &ExpressionEvaluationContext,
         _args: Vec<DataValue>,
     ) -> Result<DataValue, EvaluationError> {
-        let count = self.storage.list_accounts(context.get_entity_id()).len();
+        let count = self
+            .storage
+            .try_list_accounts(context.get_entity_id())?
+            .len();
         Ok(DataValue::Int(count as i64))
     }
 }
@@ -489,7 +492,7 @@ impl ScalarFunction for MarketValue {
                 .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
         let rate_id = self
             .storage
-            .get_unit_rate_id(context.get_entity_id(), account_id)
+            .try_get_unit_rate_id(context.get_entity_id(), account_id)?
             .ok_or_else(|| {
                 EvaluationError::InvalidArgument(format!(
                     "Account @{} has no linked rate",
@@ -537,7 +540,7 @@ impl ScalarFunction for UnrealizedGain {
                 .get_total_units(context.get_entity_id(), account_id, dim.as_ref())?;
         let rate_id = self
             .storage
-            .get_unit_rate_id(context.get_entity_id(), account_id)
+            .try_get_unit_rate_id(context.get_entity_id(), account_id)?
             .ok_or_else(|| {
                 EvaluationError::InvalidArgument(format!(
                     "Account @{} has no linked rate",

@@ -45,6 +45,8 @@ pub type TransactionId = u64;
 /// Net changes per exact dimension value. The first day includes the opening balance.
 pub type AccrualMovements = BTreeMap<Date, HashMap<Arc<DataValue>, Decimal>>;
 
+pub type AccountList = Vec<(Arc<str>, AccountType)>;
+
 pub trait StorageBackend: Send + Sync {
     /// Serialize batches sharing a connection or an in-memory snapshot.
     /// Single-session implementations should also hold this lock for each operation.
@@ -56,6 +58,13 @@ pub trait StorageBackend: Send + Sync {
     /// A pool can provide one isolated connection per batch instead of taking the store lock.
     fn script_lock(&self) -> Option<&crate::transactions::SessionLock> {
         Some(self.session_lock())
+    }
+
+    /// Opt in when CREATE, SET and SPLIT validate or stage all changes
+    /// before applying them. The executor holds this lock across evaluation
+    /// and the single storage operation instead of creating a full snapshot.
+    fn atomic_write_lock(&self) -> Option<&crate::transactions::SessionLock> {
+        None
     }
 
     /// Establish a consistent read snapshot or coordinate writes to the specified books.
@@ -71,7 +80,15 @@ pub trait StorageBackend: Send + Sync {
     // Entity management
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError>;
     fn list_entities(&self) -> Vec<Arc<str>>;
+    /// Use this in scripts and service endpoints so failures cannot become empty data.
+    fn try_list_entities(&self) -> Result<Vec<Arc<str>>, StorageError> {
+        Ok(self.list_entities())
+    }
     fn entity_exists(&self, entity_id: &str) -> bool;
+    /// Use this in scripts and service endpoints so failures cannot become empty data.
+    fn try_entity_exists(&self, entity_id: &str) -> Result<bool, StorageError> {
+        Ok(self.entity_exists(entity_id))
+    }
 
     // All data operations scoped by entity_id
     fn create_account(
@@ -121,7 +138,15 @@ pub trait StorageBackend: Send + Sync {
         to: Date,
     ) -> Result<HashSet<Arc<DataValue>>, StorageError>;
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)>;
+    /// Use this in scripts and service endpoints so failures cannot become empty data.
+    fn try_list_accounts(&self, entity_id: &str) -> Result<AccountList, StorageError> {
+        Ok(self.list_accounts(entity_id))
+    }
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>>;
+    /// Use this in scripts and service endpoints so failures cannot become empty data.
+    fn try_list_rates(&self, entity_id: &str) -> Result<Vec<Arc<str>>, StorageError> {
+        Ok(self.list_rates(entity_id))
+    }
 
     fn begin_transaction(&self) -> Result<TransactionId, StorageError>;
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError>;
@@ -169,5 +194,13 @@ pub trait StorageBackend: Send + Sync {
         self.split_lots(entity_id, account_id, ratio.units(Decimal::ONE)?, dimension)
     }
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>>;
+    /// Use this in scripts and service endpoints so failures cannot become empty data.
+    fn try_get_unit_rate_id(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+    ) -> Result<Option<Arc<str>>, StorageError> {
+        Ok(self.get_unit_rate_id(entity_id, account_id))
+    }
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool;
 }

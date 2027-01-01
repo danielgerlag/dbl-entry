@@ -119,6 +119,14 @@ impl Connections {
             transactions,
         } = &mut **connection;
         let result = transactions.finish(id, commit, |sql| {
+            // PostgreSQL accepts COMMIT on an aborted transaction and
+            // silently performs ROLLBACK. A preceding statement in the
+            // same round trip reports the failure and prevents that COMMIT.
+            let sql = if sql == "COMMIT" {
+                "SELECT 1; COMMIT"
+            } else {
+                sql
+            };
             client.batch_execute(sql).map_err(database_error)
         });
         if !transactions.is_active() || matches!(result, Err(StorageError::DatabaseError(_))) {

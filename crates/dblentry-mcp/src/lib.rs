@@ -11,6 +11,10 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+fn schema_error(_: dblentry_core::StorageError) -> ErrorData {
+    ErrorData::internal_error("Storage metadata query failed", None)
+}
+
 const FQL_REFERENCE: &str = include_str!("../../../docs/ai/fql-reference.md");
 
 /// Result of executing a single FQL statement.
@@ -322,14 +326,15 @@ impl DblEntryMcp {
     }
 
     #[tool(description = "List all entities in the system.")]
-    fn list_entities(&self) -> String {
+    fn list_entities(&self) -> Result<String, ErrorData> {
         let entities: Vec<String> = self
             .storage
-            .list_entities()
+            .try_list_entities()
+            .map_err(schema_error)?
             .iter()
             .map(|e| e.to_string())
             .collect();
-        serde_json::to_string_pretty(&entities).unwrap()
+        Ok(serde_json::to_string_pretty(&entities).unwrap())
     }
 
     #[tool(
@@ -339,7 +344,11 @@ impl DblEntryMcp {
         &self,
         Parameters(input): Parameters<EntityQuery>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.storage.entity_exists(&input.entity) {
+        if !self
+            .storage
+            .try_entity_exists(&input.entity)
+            .map_err(schema_error)?
+        {
             return Ok(CallToolResult::error(vec![Content::text(format!(
                 "Entity not found: {}",
                 input.entity
@@ -347,21 +356,27 @@ impl DblEntryMcp {
         }
         let accounts: Vec<serde_json::Value> = self
             .storage
-            .list_accounts(&input.entity)
+            .try_list_accounts(&input.entity)
+            .map_err(schema_error)?
             .iter()
             .map(|(id, acct_type)| {
                 let id_str = id.to_string();
-                serde_json::json!({
+                let rate = self
+                    .storage
+                    .try_get_unit_rate_id(&input.entity, &id_str)
+                    .map_err(schema_error)?;
+                Ok(serde_json::json!({
                     "id": id_str,
                     "type": format!("{:?}", acct_type).to_lowercase(),
-                    "is_unit_account": self.storage.is_unit_account(&input.entity, &id_str),
-                    "unit_rate_id": self.storage.get_unit_rate_id(&input.entity, &id_str).map(|r| r.to_string()),
-                })
+                    "is_unit_account": rate.is_some(),
+                    "unit_rate_id": rate.map(|r| r.to_string()),
+                }))
             })
-            .collect();
+            .collect::<Result<_, ErrorData>>()?;
         let rates: Vec<String> = self
             .storage
-            .list_rates(&input.entity)
+            .try_list_rates(&input.entity)
+            .map_err(schema_error)?
             .iter()
             .map(|r| r.to_string())
             .collect();

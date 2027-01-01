@@ -107,6 +107,11 @@ impl Drop for ScriptTransaction<'_> {
     }
 }
 
+pub(crate) enum TransactionOutcome<T> {
+    Commit(T),
+    Rollback(T),
+}
+
 impl StatementExecutor {
     pub fn new(
         expression_evaluator: Arc<ExpressionEvaluator>,
@@ -118,6 +123,10 @@ impl StatementExecutor {
         }
     }
 
+    pub fn try_list_entities(&self) -> Result<Vec<Arc<str>>, dblentry_core::StorageError> {
+        self.storage.try_list_entities()
+    }
+
     pub fn list_entities(&self) -> Vec<Arc<str>> {
         self.storage.list_entities()
     }
@@ -127,15 +136,30 @@ impl StatementExecutor {
         context: &mut ExecutionContext,
         statement: &Statement,
     ) -> Result<ExecutionResult, EvaluationError> {
-        // SELL depletes lots before validating the gain and posting its journal.
-        // Standalone calls need the same rollback boundary as a complete script.
-        if matches!(statement, Statement::Sell(_)) {
-            let mut sale_context = context.clone();
-            // Keep an explicit caller transaction intact. The storage backend
-            // opens a savepoint for this one-statement script when needed.
-            sale_context.transaction_id = None;
-            let results =
-                self.execute_script(&mut sale_context, std::slice::from_ref(statement))?;
+        if matches!(
+            statement,
+            Statement::Create(_) | Statement::Set(_) | Statement::Split(_)
+        ) {
+            if let Some(lock) = self.storage.atomic_write_lock() {
+                let _session = lock.lock();
+                return self.execute_statement(context, statement);
+            }
+        }
+        // Other writes get the same atomic boundary as scripts. When
+        // the caller is inside BEGIN, this creates a savepoint and preserves
+        // the caller's transaction ID, including on error.
+        if matches!(
+            statement,
+            Statement::Create(_)
+                | Statement::Accrue(_)
+                | Statement::Distribute(_)
+                | Statement::Sell(_)
+                | Statement::Split(_)
+                | Statement::Set(_)
+        ) {
+            let mut child = context.clone();
+            child.transaction_id = None;
+            let results = self.execute_script(&mut child, std::slice::from_ref(statement))?;
             return Ok(results
                 .into_iter()
                 .next()
@@ -169,7 +193,7 @@ impl StatementExecutor {
                 SetCommand::Rate(r) => self.set_rate(context, r)?,
             },
             Statement::UseEntity(name) => {
-                if !self.storage.entity_exists(name) {
+                if !self.storage.try_entity_exists(name)? {
                     return Err(EvaluationError::StorageError(
                         crate::storage::StorageError::EntityNotFound(name.to_string()),
                     ));
@@ -232,6 +256,7 @@ impl StatementExecutor {
     ) -> Result<Vec<ExecutionResult>, EvaluationError> {
         self.transaction(context, statements, |_, ctx| {
             self.run_statements(ctx, statements)
+                .map(TransactionOutcome::Commit)
         })
     }
 
@@ -251,7 +276,10 @@ impl StatementExecutor {
         &self,
         context: &mut ExecutionContext,
         statements: &[Statement],
-        run: impl FnOnce(&dyn StorageBackend, &mut ExecutionContext) -> Result<T, EvaluationError>,
+        run: impl FnOnce(
+            &dyn StorageBackend,
+            &mut ExecutionContext,
+        ) -> Result<TransactionOutcome<T>, EvaluationError>,
     ) -> Result<T, EvaluationError> {
         if context.transaction_id.is_some() {
             return Err(EvaluationError::General(
@@ -278,7 +306,16 @@ impl StatementExecutor {
         }
         self.storage
             .prepare_script(&writers.into_iter().collect::<Vec<_>>())?;
-        let results = run(self.storage.as_ref(), &mut script.context)?;
+        let results = match run(self.storage.as_ref(), &mut script.context)? {
+            TransactionOutcome::Commit(value) => value,
+            TransactionOutcome::Rollback(value) => {
+                // A serialization conflict can leave PostgreSQL in the failed
+                // transaction state. Roll back before reporting a retry.
+                self.storage.rollback_transaction(outer)?;
+                script.outer = None;
+                return Ok(value);
+            }
+        };
         if script.context.transaction_id.is_some() {
             return Err(EvaluationError::General(
                 "BEGIN requires COMMIT or ROLLBACK".into(),

@@ -1,3 +1,4 @@
+use crate::statement_executor::TransactionOutcome::{Commit, Rollback};
 use crate::{
     ast::Statement,
     auth::CallerScope,
@@ -182,15 +183,15 @@ impl IdempotencyStore {
                 )? {
                     Claim::Replay(body) => {
                         return serde_json::from_str(&body)
-                            .map(Outcome::Replay)
+                            .map(|body| Rollback(Outcome::Replay(body)))
                             .map_err(|_| {
                                 EvaluationError::General(
                                     "Invalid stored idempotency receipt".into(),
                                 )
                             })
                     }
-                    Claim::Conflict => return Ok(Outcome::Conflict),
-                    Claim::Busy => return Ok(Outcome::Busy),
+                    Claim::Conflict => return Ok(Rollback(Outcome::Conflict)),
+                    Claim::Busy => return Ok(Rollback(Outcome::Busy)),
                     Claim::New => {}
                 }
             }
@@ -202,7 +203,7 @@ impl IdempotencyStore {
                     .saturating_add(self.ttl.as_secs().try_into().unwrap_or(i64::MAX));
                 log.complete(&key.id, &value.to_string(), expires)?;
             }
-            Ok(Outcome::New(value))
+            Ok(Commit(Outcome::New(value)))
         })?;
         // SQL stores remain authoritative across replicas and restarts.
         if !durable {

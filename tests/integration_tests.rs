@@ -41,6 +41,7 @@ macro_rules! backend_test {
     };
 }
 
+mod atomic;
 mod postgres_pool;
 mod precision;
 mod receipts;

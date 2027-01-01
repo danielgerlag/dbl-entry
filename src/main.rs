@@ -573,8 +573,9 @@ async fn rest_list_accounts(State(exec): State<Arc<StatementExecutor>>) -> impl 
 async fn rest_list_entities(
     State(exec): State<Arc<StatementExecutor>>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
-    let entities = tokio::task::spawn_blocking(move || exec.list_entities())
+    let entities = tokio::task::spawn_blocking(move || exec.try_list_entities())
         .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .iter()
         .map(|entity| entity.to_string())
