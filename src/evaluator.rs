@@ -59,14 +59,11 @@ fn compare(left: &DataValue, right: &DataValue) -> Result<std::cmp::Ordering, Ev
 
 // FQL numeric equality is independent of the representation used for storage keys.
 fn equal(left: &DataValue, right: &DataValue) -> Result<bool, EvaluationError> {
-    match (left, right) {
-        (DataValue::String(_), DataValue::String(_))
-        | (DataValue::Bool(_), DataValue::Bool(_))
-        | (DataValue::AccountId(_), DataValue::AccountId(_))
-        | (DataValue::Percentage(_), DataValue::Percentage(_))
-        | (DataValue::Null, DataValue::Null) => Ok(left == right),
-        _ => Ok(compare(left, right)?.is_eq()),
+    if std::mem::discriminant(left) == std::mem::discriminant(right) {
+        // Preserve structural equality for lists, maps and report values.
+        return Ok(left == right);
     }
+    Ok(compare(left, right)?.is_eq())
 }
 
 pub type QueryVariables = BTreeMap<Arc<str>, DataValue>;
@@ -433,8 +430,16 @@ impl ExpressionEvaluator {
                 let exp = self.evaluate_expression(context, e2)?;
                 match (base, exp) {
                     (DataValue::Int(a), DataValue::Int(b)) if b >= 0 => {
-                        let power = u32::try_from(b).map_err(|_| overflow())?;
-                        DataValue::Int(a.checked_pow(power).ok_or_else(overflow)?)
+                        // Beyond u32::MAX only these three bases can fit in i64.
+                        let result = match u32::try_from(b) {
+                            Ok(power) => a.checked_pow(power),
+                            Err(_) => match a {
+                                0 | 1 => Some(a),
+                                -1 => Some(if b % 2 == 0 { 1 } else { -1 }),
+                                _ => None,
+                            },
+                        };
+                        DataValue::Int(result.ok_or_else(overflow)?)
                     }
                     (a, b) => {
                         let base = numeric(&a)?;

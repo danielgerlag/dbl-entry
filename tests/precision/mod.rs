@@ -357,6 +357,8 @@ backend_test!(
             "9007199254740993 > 9007199254740992.0",
             "12.0 IN [1, 12]",
             "12 IN [1.5, 12.0]",
+            "[1] IN [[1]]",
+            "CASE [1] WHEN [1] THEN TRUE ELSE FALSE END",
             "CASE 12.0 WHEN 12 THEN TRUE ELSE FALSE END",
             "CASE 12 WHEN 12.0 THEN TRUE ELSE FALSE END",
         ] {
@@ -367,7 +369,13 @@ backend_test!(
                 "{expression}"
             );
         }
-        for expression in ["12.0 > 12", "12 != 12.0", "12.5 IN [12, 13]", "12 = 12.5"] {
+        for expression in [
+            "12.0 > 12",
+            "12 != 12.0",
+            "12.5 IN [12, 13]",
+            "[1] IN [[2]]",
+            "12 = 12.5",
+        ] {
             let rows = run_batch(exec, ctx, &format!("GET {expression} AS result"));
             assert_eq!(
                 rows[0].variables["result"],
@@ -419,6 +427,15 @@ backend_test!(
             assert!(err.to_string().contains("overflow"), "{expression}: {err}");
             let check = run_batch(exec, ctx, CHECK_BANK);
             assert_money(&check[0].variables["bank"], "0", expression);
+        }
+        for (base, exp, expected) in [
+            (0, 4294967296_i64, 0),
+            (1, 4294967296, 1),
+            (-1, 4294967296, 1),
+            (-1, 4294967297, -1),
+        ] {
+            let rows = run_batch(exec, ctx, &format!("GET ({base}) ^ {exp} AS result"));
+            assert_eq!(rows[0].variables["result"], DataValue::Int(expected));
         }
         for expr in ["1 / 0", "1 % 0.0", "1.0 / 0", "1.0 % 0.0", "0 ^ -1"] {
             let stmt = lexer::parse(&format!("GET {expr} AS result")).unwrap();
