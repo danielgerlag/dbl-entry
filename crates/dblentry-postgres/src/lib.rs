@@ -1,11 +1,11 @@
 use dblentry_core::decimal::SplitRatio;
 use dblentry_core::decimal::{add_amount, decimal_value};
-use dblentry_core::transactions::{SessionLock, SqlTransactions};
+mod pool;
 use std::{
     collections::{BTreeMap, HashSet},
     ops::Bound,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 mod client;
@@ -21,38 +21,62 @@ use dblentry_core::{
     TransactionId,
 };
 
+pub const DEFAULT_POOL_SIZE: u32 = 8;
+
 pub struct PostgresStorage {
-    session: SessionLock,
-    client: Mutex<Client>,
-    transactions: Mutex<SqlTransactions>,
+    pool: pool::Connections,
+}
+
+// Release the pinned session even if a low-level operation unwinds and
+// the same worker subsequently handles another request.
+struct TransactionGuard<'a> {
+    storage: &'a PostgresStorage,
+    active: Option<TransactionId>,
+}
+
+impl Drop for TransactionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.active.take() {
+            if let Err(error) = self.storage.rollback_transaction(id) {
+                tracing::error!(%error, "Failed to roll back PostgreSQL transaction");
+            }
+        }
+    }
 }
 
 impl PostgresStorage {
     pub fn new(connection_string: &str) -> Result<Self, StorageError> {
-        let client = Client::connect(connection_string).map_err(|e| {
-            StorageError::DatabaseError(format!("PostgreSQL connection failed: {}", e))
-        })?;
+        Self::with_pool_size(connection_string, DEFAULT_POOL_SIZE)
+    }
 
+    pub fn with_pool_size(url: &str, size: u32) -> Result<Self, StorageError> {
         let storage = Self {
-            session: SessionLock::default(),
-            client: Mutex::new(client),
-            transactions: Mutex::default(),
+            pool: pool::Connections::new(url, size)?,
         };
         storage.init_schema()?;
         Ok(storage)
     }
 
-    fn execute_boundary(&self, sql: &str) -> Result<(), StorageError> {
-        tracing::debug!(sql, "Executing transaction boundary");
-        self.client
-            .lock()
-            .unwrap()
-            .batch_execute(sql)
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))
+    // A direct storage call may not have an enclosing script. Keep row
+    // locks and multi-statement changes on one checkout until completion.
+    fn standalone<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let id = self.begin_transaction()?;
+        let mut guard = TransactionGuard {
+            storage: self,
+            active: Some(id),
+        };
+        let value = operation()?;
+        self.commit_transaction(id)?;
+        guard.active = None;
+        Ok(value)
     }
 
     fn init_schema(&self) -> Result<(), StorageError> {
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
         client
             .batch_execute(
                 "
@@ -157,18 +181,19 @@ impl PostgresStorage {
     }
 
     fn next_sequence(client: &mut Client) -> Result<u64, StorageError> {
-        client
-            .execute(
-                "UPDATE sequence_counter SET value = value + 1 WHERE id = 1",
+        let row = client
+            .query_one(
+                "UPDATE sequence_counter SET value = value + 1 WHERE id = 1 RETURNING value",
                 &[],
             )
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        let row = client
-            .query_one("SELECT value FROM sequence_counter WHERE id = 1", &[])
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let seq: i64 = row.get(0);
         Ok(seq as u64)
     }
+}
+
+fn cost_overflow() -> StorageError {
+    StorageError::Other("cost exceeds decimal precision".into())
 }
 
 fn date_to_str(d: Date) -> String {
@@ -238,13 +263,33 @@ fn data_value_to_str(dv: &DataValue) -> String {
 }
 
 impl StorageBackend for PostgresStorage {
-    fn session_lock(&self) -> &SessionLock {
-        &self.session
+    fn script_lock(&self) -> Option<&dblentry_core::transactions::SessionLock> {
+        None
+    }
+
+    fn prepare_script(&self, write_entities: &[&str]) -> Result<(), StorageError> {
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
+        if write_entities.is_empty() {
+            // A multi-query report must see a single snapshot while writers run.
+            client
+                .batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        } else {
+            // Coordinate read-modify-write scripts per book, in a stable lock order.
+            client
+                .query(
+                    "SELECT id FROM entities WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
+                    &[&write_entities],
+                )
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        }
+        Ok(())
     }
 
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
         client
             .execute(
                 "INSERT INTO entities (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
@@ -255,8 +300,10 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_entities(&self) -> Vec<Arc<str>> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let Ok(conn) = self.pool.checkout() else {
+            return Vec::new();
+        };
+        let mut client = conn.borrow_mut();
         let rows = client
             .query("SELECT id FROM entities ORDER BY id", &[])
             .unwrap_or_default();
@@ -269,8 +316,10 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn entity_exists(&self, entity_id: &str) -> bool {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let Ok(conn) = self.pool.checkout() else {
+            return false;
+        };
+        let mut client = conn.borrow_mut();
         let result = client.query_one(
             "SELECT COUNT(*) > 0 FROM entities WHERE id = $1",
             &[&entity_id],
@@ -286,8 +335,8 @@ impl StorageBackend for PostgresStorage {
         entity_id: &str,
         account: &AccountExpression,
     ) -> Result<(), StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
         let unit_rate_id_opt = account.unit_rate_id.as_ref().map(|r| r.as_ref());
         let rows = client
             .execute(
@@ -303,14 +352,13 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn create_rate(&self, _entity_id: &str, _rate: &CreateRateCommand) -> Result<(), StorageError> {
-        let _session = self.session.lock();
         // Rate creation is a no-op; rates are stored via set_rate
         Ok(())
     }
 
     fn set_rate(&self, entity_id: &str, command: &SetRateCommand) -> Result<(), StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
         let date_str = date_to_str(command.date);
         let val_str = command.rate.to_string();
         client
@@ -324,8 +372,8 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn get_rate(&self, entity_id: &str, id: &str, date: Date) -> Result<Decimal, StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
         let date_str = date_to_str(date);
         let result = client.query_opt(
             "SELECT value FROM rates WHERE entity_id = $1 AND id = $2 AND date <= $3 ORDER BY date DESC LIMIT 1",
@@ -347,9 +395,12 @@ impl StorageBackend for PostgresStorage {
         entity_id: &str,
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
-        let _session = self.session.lock();
+        if self.pool.pinned().is_none() {
+            return self.standalone(|| self.create_journal(entity_id, command));
+        }
         command.validate_balance()?;
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
         let jid = Uuid::new_v4().to_string();
         let seq = Self::next_sequence(&mut client)?;
         let seq_i64 = seq as i64;
@@ -505,7 +556,7 @@ impl StorageBackend for PostgresStorage {
                         .query(
                             "SELECT id, units_remaining FROM lots
                              WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0
-                             ORDER BY date ASC, id ASC",
+                             ORDER BY date ASC, id ASC FOR UPDATE",
                             &[&entity_id, &account_id.as_ref()],
                         )
                         .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
@@ -538,6 +589,9 @@ impl StorageBackend for PostgresStorage {
                                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                         }
                     }
+                    if remaining > Decimal::ZERO {
+                        return Err(StorageError::Other("Insufficient units".into()));
+                    }
                 }
             }
         }
@@ -552,8 +606,8 @@ impl StorageBackend for PostgresStorage {
         date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
 
         // Verify account exists
         let exists = client
@@ -610,8 +664,8 @@ impl StorageBackend for PostgresStorage {
         to: Bound<Date>,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<DataValue, StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
 
         // Verify account exists
         let exists = client
@@ -752,8 +806,8 @@ impl StorageBackend for PostgresStorage {
         from: Date,
         to: Date,
     ) -> Result<AccrualMovements, StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
         let rows = client.query(
             "SELECT led.dimension_value, greatest(le.date, $4::text), SUM(le.amount::numeric)::text
              FROM ledger_entries le
@@ -782,8 +836,8 @@ impl StorageBackend for PostgresStorage {
         from: Date,
         to: Date,
     ) -> Result<HashSet<Arc<DataValue>>, StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
 
         // Ledger dates are text. In some collations a negative sentinel year
         // sorts after positive years, so omit the lower bound for all history.
@@ -814,8 +868,10 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let Ok(conn) = self.pool.checkout() else {
+            return Vec::new();
+        };
+        let mut client = conn.borrow_mut();
         let rows = client
             .query(
                 "SELECT id, account_type FROM accounts WHERE entity_id = $1 ORDER BY id",
@@ -833,8 +889,10 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let Ok(conn) = self.pool.checkout() else {
+            return Vec::new();
+        };
+        let mut client = conn.borrow_mut();
         let rows = client
             .query(
                 "SELECT DISTINCT id FROM rates WHERE entity_id = $1 ORDER BY id",
@@ -851,27 +909,15 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
-        let _session = self.session.lock();
-        self.transactions
-            .lock()
-            .unwrap()
-            .begin(|sql| self.execute_boundary(sql))
+        self.pool.begin()
     }
 
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        let _session = self.session.lock();
-        self.transactions
-            .lock()
-            .unwrap()
-            .finish(tx_id, true, |sql| self.execute_boundary(sql))
+        self.pool.finish(tx_id, true)
     }
 
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError> {
-        let _session = self.session.lock();
-        self.transactions
-            .lock()
-            .unwrap()
-            .finish(tx_id, false, |sql| self.execute_boundary(sql))
+        self.pool.finish(tx_id, false)
     }
 
     fn get_lots(
@@ -880,8 +926,8 @@ impl StorageBackend for PostgresStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Vec<LotItem>, StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
 
         let lot_rows: Vec<(i64, String, String, String)> = match dimension {
             Some((dim_key, dim_val)) => {
@@ -961,8 +1007,8 @@ impl StorageBackend for PostgresStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
 
         let total_str: String = match dimension {
             Some((dim_key, dim_val)) => {
@@ -1005,24 +1051,22 @@ impl StorageBackend for PostgresStorage {
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) -> Result<Decimal, StorageError> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        if self.pool.pinned().is_none() {
+            return self.standalone(|| {
+                self.deplete_lots(entity_id, account_id, units, method, dimensions)
+            });
+        }
+        let conn = self.pool.checkout()?;
+        let mut client = conn.borrow_mut();
 
-        let order = match method {
-            CostMethod::Fifo => "ASC",
-            CostMethod::Lifo => "DESC",
-            CostMethod::Average => "ASC",
-        };
-
-        // Build query with optional dimension filtering
-        let lot_rows: Vec<(i64, String, String)> = if dimensions.is_empty() {
-            let query = format!(
-                "SELECT id, units_remaining, cost_per_unit FROM lots
+        // All mutations lock in (date, id) order. Apply LIFO only after
+        // locking the complete set, including for dimension-filtered sales.
+        let mut lot_rows: Vec<(i64, String, String)> = if dimensions.is_empty() {
+            let query = "SELECT id, units_remaining, cost_per_unit FROM lots
                  WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0
-                 ORDER BY date {order}, id {order}"
-            );
+                 ORDER BY date ASC, id ASC FOR UPDATE";
             let rows = client
-                .query(&query, &[&entity_id, &account_id])
+                .query(query, &[&entity_id, &account_id])
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             rows.iter()
                 .map(|r| (r.get(0), r.get(1), r.get(2)))
@@ -1042,7 +1086,7 @@ impl StorageBackend for PostgresStorage {
                 "SELECT id, units_remaining, cost_per_unit FROM lots
                  WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0
                    AND {}
-                 ORDER BY date {order}, id {order}",
+                 ORDER BY date ASC, id ASC FOR UPDATE",
                 dim_conditions.join(" AND ")
             );
 
@@ -1069,6 +1113,13 @@ impl StorageBackend for PostgresStorage {
                 .collect()
         };
 
+        let mut available = dblentry_core::decimal::ExactSum::default();
+        for (_, amount, _) in &lot_rows {
+            available.push(decimal_value(amount)?);
+        }
+        if !available.covers(units) {
+            return Err(StorageError::Other("Insufficient units".into()));
+        }
         if matches!(method, CostMethod::Average) {
             // Calculate weighted average cost across all matching lots
             let mut total_units = Decimal::ZERO;
@@ -1078,15 +1129,20 @@ impl StorageBackend for PostgresStorage {
                     .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
                 let cpu = Decimal::from_str(cpu_str)
                     .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
-                total_units += lot_units;
-                total_cost += lot_units * cpu;
+                total_units = add_amount(total_units, lot_units)?;
+                total_cost = add_amount(
+                    total_cost,
+                    lot_units.checked_mul(cpu).ok_or_else(cost_overflow)?,
+                )?;
             }
 
             if total_units.is_zero() {
                 return Ok(Decimal::ZERO);
             }
 
-            let avg_cost = total_cost / total_units;
+            let avg_cost = total_cost
+                .checked_div(total_units)
+                .ok_or_else(cost_overflow)?;
             let mut remaining = units;
             let mut cost_basis = Decimal::ZERO;
 
@@ -1098,7 +1154,9 @@ impl StorageBackend for PostgresStorage {
                     .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
                 if lot_units <= remaining {
                     remaining -= lot_units;
-                    cost_basis += lot_units * avg_cost;
+                    cost_basis = cost_basis
+                        .checked_add(lot_units.checked_mul(avg_cost).ok_or_else(cost_overflow)?)
+                        .ok_or_else(cost_overflow)?;
                     client
                         .execute(
                             "UPDATE lots SET units_remaining = '0' WHERE id = $1",
@@ -1106,7 +1164,9 @@ impl StorageBackend for PostgresStorage {
                         )
                         .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 } else {
-                    cost_basis += remaining * avg_cost;
+                    cost_basis = cost_basis
+                        .checked_add(remaining.checked_mul(avg_cost).ok_or_else(cost_overflow)?)
+                        .ok_or_else(cost_overflow)?;
                     let new_remaining = (lot_units - remaining).to_string();
                     remaining = Decimal::ZERO;
                     client
@@ -1120,7 +1180,9 @@ impl StorageBackend for PostgresStorage {
 
             Ok(cost_basis)
         } else {
-            // FIFO / LIFO
+            if matches!(method, CostMethod::Lifo) {
+                lot_rows.reverse();
+            }
             let mut remaining = units;
             let mut cost_basis = Decimal::ZERO;
 
@@ -1134,7 +1196,9 @@ impl StorageBackend for PostgresStorage {
                     .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
                 if lot_units <= remaining {
                     remaining -= lot_units;
-                    cost_basis += lot_units * cpu;
+                    cost_basis = cost_basis
+                        .checked_add(lot_units.checked_mul(cpu).ok_or_else(cost_overflow)?)
+                        .ok_or_else(cost_overflow)?;
                     client
                         .execute(
                             "UPDATE lots SET units_remaining = '0' WHERE id = $1",
@@ -1142,7 +1206,9 @@ impl StorageBackend for PostgresStorage {
                         )
                         .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 } else {
-                    cost_basis += remaining * cpu;
+                    cost_basis = cost_basis
+                        .checked_add(remaining.checked_mul(cpu).ok_or_else(cost_overflow)?)
+                        .ok_or_else(cost_overflow)?;
                     let new_remaining = (lot_units - remaining).to_string();
                     remaining = Decimal::ZERO;
                     client
@@ -1177,13 +1243,12 @@ impl StorageBackend for PostgresStorage {
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
         let ratio = SplitRatio::new(new_units, old_units)?;
-        let _session = self.session.lock();
         let (key, value) = dimension
             .map(|(key, value)| (Some(key.as_ref()), data_value_to_str(value)))
             .unwrap_or_default();
-        let tx = self.begin_transaction()?;
-        let result = (|| -> Result<(), StorageError> {
-            let mut client = self.client.lock().unwrap();
+        self.standalone(|| {
+            let conn = self.pool.checkout()?;
+            let mut client = conn.borrow_mut();
             let rows = client.query(
                 "SELECT id, units_remaining, cost_per_unit FROM lots
                  WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0
@@ -1191,7 +1256,7 @@ impl StorageBackend for PostgresStorage {
                      SELECT 1 FROM lot_dimensions ld
                      WHERE ld.lot_id = lots.id AND ld.dimension_key = $3
                        AND (ld.dimension_value = $4 OR ld.dimension_value LIKE $5 || '/%' ESCAPE '\\')
-                   )) ORDER BY id FOR UPDATE",
+                   )) ORDER BY date ASC, id ASC FOR UPDATE",
                 &[&entity_id,&account_id,&key,&value,&escape_like(&value)]
             ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             let mut ids = Vec::<i64>::new();
@@ -1211,17 +1276,14 @@ impl StorageBackend for PostgresStorage {
                 )
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             Ok(())
-        })();
-        if let Err(error) = result.and_then(|_| self.commit_transaction(tx)) {
-            self.rollback_transaction(tx)?;
-            return Err(error);
-        }
-        Ok(())
+        })
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let Ok(conn) = self.pool.checkout() else {
+            return None;
+        };
+        let mut client = conn.borrow_mut();
         let result = client.query_opt(
             "SELECT unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
             &[&entity_id, &account_id],
@@ -1236,8 +1298,10 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {
-        let _session = self.session.lock();
-        let mut client = self.client.lock().unwrap();
+        let Ok(conn) = self.pool.checkout() else {
+            return false;
+        };
+        let mut client = conn.borrow_mut();
         let result = client.query_opt(
             "SELECT unit_rate_id IS NOT NULL FROM accounts WHERE entity_id = $1 AND id = $2",
             &[&entity_id, &account_id],
@@ -1246,5 +1310,31 @@ impl StorageBackend for PostgresStorage {
             Ok(Some(row)) => row.get::<_, bool>(0),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn panicking_standalone_operation_releases_the_worker_session() {
+        let url = std::env::var("DBLENTRY_TEST_POSTGRES_URL").unwrap();
+        let storage = PostgresStorage::with_pool_size(&url, 1).unwrap();
+        let abandoned = Uuid::new_v4().to_string();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<(), _> = storage.standalone(|| {
+                storage.create_entity(&abandoned)?;
+                panic!("aborted operation");
+            });
+        }));
+        assert!(result.is_err());
+        assert!(storage.pool.pinned().is_none());
+        assert!(!storage.entity_exists(&abandoned));
+        let next = Uuid::new_v4().to_string();
+        storage.standalone(|| storage.create_entity(&next)).unwrap();
+        let observer = PostgresStorage::with_pool_size(&url, 1).unwrap();
+        assert!(observer.entity_exists(&next));
     }
 }

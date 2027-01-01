@@ -12,3 +12,4 @@ rust_decimal = { version = "1.31", features = ["maths"] }
 time = { version = "0.3.23", features = ["std"] }
 tracing = "0.1"
 uuid = { version = "1.4.0", features = ["v4"] }
+r2d2 = "0.8"

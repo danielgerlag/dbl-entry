@@ -119,7 +119,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "postgres" => {
             tracing::info!("Using PostgreSQL storage backend");
-            Arc::new(PostgresStorage::new(&config.storage.postgres_url)?)
+            Arc::new(PostgresStorage::with_pool_size(
+                &config.storage.postgres_url,
+                config.storage.postgres_pool_size,
+            )?)
         }
         _ => {
             tracing::info!("Using in-memory storage backend");

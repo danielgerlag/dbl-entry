@@ -7,11 +7,14 @@ pub type SessionLock = parking_lot::ReentrantMutex<()>;
 
 #[derive(Default)]
 pub struct SqlTransactions {
-    next_id: TransactionId,
     stack: Vec<TransactionId>,
 }
 
 impl SqlTransactions {
+    pub fn is_active(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
     pub fn begin(
         &mut self,
         execute: impl FnOnce(&str) -> Result<(), StorageError>,
@@ -21,9 +24,12 @@ impl SqlTransactions {
         } else {
             "SAVEPOINT dblentry_tx"
         })?;
-        self.next_id += 1;
-        self.stack.push(self.next_id);
-        Ok(self.next_id)
+        // Different pooled sessions must never accept one another's handles.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.stack.push(id);
+        Ok(id)
     }
 
     pub fn finish(

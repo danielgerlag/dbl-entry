@@ -39,6 +39,10 @@ impl ExactSum {
         self.0 += &other.0;
     }
 
+    pub fn covers(&self, amount: Decimal) -> bool {
+        self.0 >= wide(amount)
+    }
+
     pub fn finish(self) -> Result<Decimal, StorageError> {
         decimal_value(&self.0.normalized().to_plain_string())
     }

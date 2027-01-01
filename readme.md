@@ -106,6 +106,7 @@ json = false
 backend = "memory"        # "memory", "sqlite", or "postgres"
 # sqlite_path = "dblentry.db"  # path for sqlite backend
 # postgres_url = "host=localhost user=dblentry password=dblentry dbname=dblentry"
+# postgres_pool_size = 8  # maximum connections per server process
 
 [auth]
 enabled = false
@@ -118,6 +119,10 @@ enabled = false
 enabled = false
 # port = 50051
 ```
+
+PostgreSQL keeps one idle connection when capacity permits and grows on demand, up to `postgres_pool_size` (default 8, minimum 1) per storage instance. Pool checkout times out after 10 seconds. Each script keeps one connection through commit or rollback, including explicit savepoints. Read-only scripts use a consistent snapshot. Writers lock the affected books in a stable order. Set the limit with the database's connection budget and number of server instances in mind.
+
+Rust callers using low-level PostgreSQL transactions must begin, use and finish each transaction on the same synchronous thread. Use `execute_script_async` for async calls so the entire script runs on a blocking worker.
 
 CLI flags override config values:
 ```bash

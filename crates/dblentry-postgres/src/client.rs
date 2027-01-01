@@ -5,12 +5,13 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 
 fn blocking<T: Send>(op: impl FnOnce() -> T + Send) -> T {
     match Handle::try_current() {
-        Err(_) => op(),
+        Err(error) if error.is_missing_context() => op(),
         Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(op)
         }
-        // block_in_place is unavailable on a single-thread runtime.
-        Ok(_) => std::thread::scope(|scope| scope.spawn(op).join().unwrap()),
+        // A single-thread runtime or destroyed Tokio thread-local context
+        // (abandoned pooled transaction) requires a fresh worker.
+        _ => std::thread::scope(|scope| scope.spawn(op).join().unwrap()),
     }
 }
 
@@ -19,6 +20,10 @@ pub struct Client(Option<postgres::Client>);
 impl Client {
     pub fn connect(url: &str) -> Result<Self, Error> {
         blocking(|| postgres::Client::connect(url, NoTls)).map(|client| Self(Some(client)))
+    }
+
+    pub fn is_closed(&mut self) -> bool {
+        self.inner().is_closed()
     }
 
     fn inner(&mut self) -> &mut postgres::Client {

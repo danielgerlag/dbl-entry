@@ -60,6 +60,8 @@ pub struct StorageConfig {
     /// PostgreSQL connection string (only used when backend = "postgres")
     #[serde(default = "default_postgres_url")]
     pub postgres_url: String,
+    #[serde(default = "default_postgres_pool_size")]
+    pub postgres_pool_size: u32,
 }
 
 impl Default for StorageConfig {
@@ -68,6 +70,7 @@ impl Default for StorageConfig {
             backend: default_storage_backend(),
             sqlite_path: default_sqlite_path(),
             postgres_url: default_postgres_url(),
+            postgres_pool_size: default_postgres_pool_size(),
         }
     }
 }
@@ -78,6 +81,10 @@ fn default_storage_backend() -> String {
 
 fn default_sqlite_path() -> String {
     "dblentry.db".to_string()
+}
+
+fn default_postgres_pool_size() -> u32 {
+    dblentry_postgres::DEFAULT_POOL_SIZE
 }
 
 fn default_postgres_url() -> String {
