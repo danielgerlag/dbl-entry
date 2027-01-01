@@ -115,12 +115,18 @@ pub(crate) struct RequestKey {
 
 impl RequestKey {
     pub fn new(scope: &CallerScope, key: &str, body: &str, structured: bool) -> Self {
+        Self::tagged(scope, key, body, structured as u8)
+    }
+
+    // 0 and 1 preserve existing text and JSON script receipts. Distinct tags
+    // prevent a receipt from ever being decoded as a different response type.
+    pub fn tagged(scope: &CallerScope, key: &str, body: &str, tag: u8) -> Self {
         let id = Sha256::new()
             .chain_update(scope.0)
             .chain_update(key)
             .finalize();
         let fingerprint = Sha256::new()
-            .chain_update([structured as u8])
+            .chain_update([tag])
             .chain_update(body)
             .finalize();
         Self {
@@ -155,6 +161,19 @@ impl IdempotencyStore {
         key: &RequestKey,
         render: impl FnOnce(&[ExecutionResult]) -> Result<Value, EvaluationError>,
     ) -> Result<Outcome, EvaluationError> {
+        self.execute_operation(exec, context, statements, key, |ctx| {
+            render(&exec.run_statements(ctx, statements)?)
+        })
+    }
+
+    pub(crate) fn execute_operation(
+        &self,
+        exec: &StatementExecutor,
+        context: &mut ExecutionContext,
+        statements: &[Statement],
+        key: &RequestKey,
+        run: impl FnOnce(&mut ExecutionContext) -> Result<Value, EvaluationError>,
+    ) -> Result<Outcome, EvaluationError> {
         match self.check_or_claim(&key.id) {
             IdempotencyCheck::Cached(mut value, _) => {
                 return Ok(if value["fingerprint"] == key.fingerprint {
@@ -185,7 +204,7 @@ impl IdempotencyStore {
                         return serde_json::from_str(&body)
                             .map(|body| Rollback(Outcome::Replay(body)))
                             .map_err(|_| {
-                                EvaluationError::General(
+                                EvaluationError::Internal(
                                     "Invalid stored idempotency receipt".into(),
                                 )
                             })
@@ -195,8 +214,7 @@ impl IdempotencyStore {
                     Claim::New => {}
                 }
             }
-            let results = exec.run_statements(ctx, statements)?;
-            let value = render(&results)?;
+            let value = run(ctx)?;
             if let Some(log) = log {
                 let expires = OffsetDateTime::now_utc()
                     .unix_timestamp()

@@ -18,3 +18,42 @@ pub struct TextFqlMetadata {
     pub statements_executed: usize,
     pub journals_created: usize,
 }
+
+use crate::{evaluator::EvaluationError, storage::StorageError};
+use axum::http::StatusCode;
+
+/// Shared by legacy FQL, v1, REST, generated FQL and batch entries.
+pub fn evaluation_status(error: &EvaluationError) -> StatusCode {
+    use EvaluationError as E;
+    use StorageError as S;
+    match error {
+        E::Internal(_) | E::StorageError(S::IOError(_) | S::DatabaseError(_)) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        E::StorageError(S::DuplicateAccount(_) | S::EntityAlreadyExists(_)) => StatusCode::CONFLICT,
+        E::NoRateFound
+        | E::StorageError(
+            S::AccountNotFound(_) | S::EntityNotFound(_) | S::RateNotFound(_) | S::NoRateFound,
+        ) => StatusCode::NOT_FOUND,
+        E::DivideByZero
+        | E::General(_)
+        | E::StorageError(S::Other(_) | S::UnbalancedJournal(_)) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        E::InvalidType
+        | E::InvalidArgument(_)
+        | E::InvalidArgumentCount(_)
+        | E::UnknownFunction(_)
+        | E::UnknownIdentifier(_)
+        | E::StorageError(S::NoActiveTransaction) => StatusCode::BAD_REQUEST,
+    }
+}
+
+pub fn public_error(error: &EvaluationError) -> String {
+    if evaluation_status(error).is_server_error() {
+        tracing::error!(%error, "Request execution failed");
+        "Internal execution error".into()
+    } else {
+        error.to_string()
+    }
+}

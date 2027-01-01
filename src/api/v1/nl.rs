@@ -203,7 +203,7 @@ pub async fn nl_handler(
                 }),
             ),
             Err(e) => (
-                StatusCode::OK,
+                StatusCode::BAD_GATEWAY,
                 Json(NlResponse {
                     success: false,
                     fql: Some(clean_fql),
@@ -257,19 +257,19 @@ pub async fn nl_handler(
                         )
                     }
                     Err(e) => (
-                        StatusCode::OK,
+                        crate::api::evaluation_status(&e),
                         Json(NlResponse {
                             success: false,
                             fql: Some(clean_fql),
                             result: None,
                             explanation: None,
-                            error: Some(format!("Execution error: {}", e)),
+                            error: Some(crate::api::public_error(&e)),
                         }),
                     ),
                 }
             }
             Err(e) => (
-                StatusCode::OK,
+                StatusCode::BAD_GATEWAY,
                 Json(NlResponse {
                     success: false,
                     fql: Some(clean_fql),

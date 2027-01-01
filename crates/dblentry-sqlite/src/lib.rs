@@ -313,11 +313,15 @@ impl StorageBackend for SqliteStorage {
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR IGNORE INTO entities (id) VALUES (?1)",
-            params![entity_id],
-        )
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO entities (id) VALUES (?1)",
+                params![entity_id],
+            )
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        if inserted == 0 {
+            return Err(StorageError::EntityAlreadyExists(entity_id.into()));
+        }
         Ok(())
     }
 

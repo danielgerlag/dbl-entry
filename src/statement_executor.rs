@@ -204,7 +204,7 @@ impl StatementExecutor {
             }
             Statement::Begin => {
                 if context.transaction_id.is_some() {
-                    return Err(EvaluationError::General(
+                    return Err(EvaluationError::InvalidArgument(
                         "nested BEGIN is not supported".into(),
                     ));
                 }
@@ -242,7 +242,7 @@ impl StatementExecutor {
         .await
         .map_err(|error| {
             tracing::error!(%error, "Script worker failed");
-            EvaluationError::General("Script worker failed".into())
+            EvaluationError::Internal("Script worker failed".into())
         })?;
         *context = updated;
         result
@@ -281,6 +281,30 @@ impl StatementExecutor {
             &mut ExecutionContext,
         ) -> Result<TransactionOutcome<T>, EvaluationError>,
     ) -> Result<T, EvaluationError> {
+        self.transaction_inner(context, Some(statements), run)
+    }
+
+    /// The outer keyed batch has already prepared its snapshot and writer locks.
+    pub(crate) fn run_batch_entry(
+        &self,
+        context: &mut ExecutionContext,
+        statements: &[Statement],
+    ) -> Result<Vec<ExecutionResult>, EvaluationError> {
+        self.transaction_inner(context, None, |_, ctx| {
+            self.run_statements(ctx, statements)
+                .map(TransactionOutcome::Commit)
+        })
+    }
+
+    fn transaction_inner<T>(
+        &self,
+        context: &mut ExecutionContext,
+        prepare: Option<&[Statement]>,
+        run: impl FnOnce(
+            &dyn StorageBackend,
+            &mut ExecutionContext,
+        ) -> Result<TransactionOutcome<T>, EvaluationError>,
+    ) -> Result<T, EvaluationError> {
         if context.transaction_id.is_some() {
             return Err(EvaluationError::General(
                 "script requires a fresh transaction".into(),
@@ -293,19 +317,24 @@ impl StatementExecutor {
             outer: Some(outer),
             context: context.clone(),
         };
-        let mut entity = context.entity_id.as_ref();
-        let mut writers = std::collections::BTreeSet::new();
-        for statement in statements {
-            match statement {
-                Statement::UseEntity(name) => entity = name,
-                Statement::Get(_) | Statement::Begin | Statement::Commit | Statement::Rollback => {}
-                _ => {
-                    writers.insert(entity);
+        if let Some(statements) = prepare {
+            let mut entity = context.entity_id.as_ref();
+            let mut writers = std::collections::BTreeSet::new();
+            for statement in statements {
+                match statement {
+                    Statement::UseEntity(name) => entity = name,
+                    Statement::Get(_)
+                    | Statement::Begin
+                    | Statement::Commit
+                    | Statement::Rollback => {}
+                    _ => {
+                        writers.insert(entity);
+                    }
                 }
             }
+            self.storage
+                .prepare_script(&writers.into_iter().collect::<Vec<_>>())?;
         }
-        self.storage
-            .prepare_script(&writers.into_iter().collect::<Vec<_>>())?;
         let results = match run(self.storage.as_ref(), &mut script.context)? {
             TransactionOutcome::Commit(value) => value,
             TransactionOutcome::Rollback(value) => {
@@ -317,7 +346,7 @@ impl StatementExecutor {
             }
         };
         if script.context.transaction_id.is_some() {
-            return Err(EvaluationError::General(
+            return Err(EvaluationError::InvalidArgument(
                 "BEGIN requires COMMIT or ROLLBACK".into(),
             ));
         }

@@ -158,7 +158,7 @@ def verify_retries(args, backend, directory, port, entity):
     text_key = entity + "-text"
     if args.phase == "write":
         status, data = keyed(port, key, use + FAILED_BATCH)
-        if status != 500 or data["error"]["code"] != "ACCOUNT_NOT_FOUND":
+        if status != 404 or data["error"]["code"] != "ACCOUNT_NOT_FOUND":
             raise AssertionError((status, data))
         if backend == "sqlite":
             # Another process holds the writer lock past SQLite’s busy timeout.
@@ -206,14 +206,90 @@ def verify_retries(args, backend, directory, port, entity):
         raise AssertionError("text response was not replayed")
 
 
+def check_http(port, path, body, expected, key=None, credential=None):
+    headers = {"Accept": "application/json"}
+    if isinstance(body, str):
+        headers["Content-Type"] = "text/plain"
+    else:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(body)
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    if credential:
+        headers["X-API-Key"] = credential
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=15)) as conn:
+        conn.request("POST", path, body, headers)
+        res = conn.getresponse()
+        data = json.load(res)
+        if res.status != expected or (key and res.getheader("Idempotency-Key") != key):
+            raise AssertionError((path, expected, res.status, data))
+        return data
+
+
+BATCH = "/api/v1/fql/batch"
+
+
+def batch(*scripts, transaction=True):
+    return {"transaction": transaction, "statements": [
+        {"id": str(i), "fql": text} for i, text in enumerate(scripts)
+    ]}
+
+
+def check_statuses(port, entity):
+    use = f"USE ENTITY '{entity}';"
+    request(port, f"CREATE ENTITY '{entity}'; {use} CREATE ACCOUNT @bank ASSET; CREATE ACCOUNT @equity EQUITY;")
+    for fql, status in [
+        ("INVALID COMMAND;", 400), ("GET missing_function() AS result;", 400),
+        ("GET balance(@absent,2024-01-01) AS result;", 404),
+        ("CREATE ACCOUNT @bank ASSET;", 409), (f"CREATE ENTITY '{entity}';", 409),
+        (POST.replace("CREDIT @equity", "CREDIT @equity 9.99"), 422),
+    ]:
+        for path in ("/fql", "/api/v1/fql", BATCH):
+            body = batch(use, fql) if path == BATCH else use + fql
+            if check_http(port, path, body, status)["success"]:
+                raise AssertionError((path, status))
+    check_http(port, "/api/entities", {"name": entity}, 409)
+    check_http(port, "/api/accounts", {"id": "!", "account_type": "ASSET"}, 400)
+    check_http(port, BATCH, batch(use, POST), 400, "")
+
+
+def check_batches(port, entity, phase, directory):
+    use = f"USE ENTITY '{entity}';"
+    balance = "GET balance(@bank,2024-12-31) AS amount;"
+    if phase == "write":
+        check_statuses(port, entity)
+    for atomic in (True, False):
+        key = entity + str(atomic)
+        receipt = directory / (key + ".json")
+        payload = (batch(use, POST, balance) if atomic else
+                   batch(use + POST, use + FAILED_BATCH, "INVALID;", use + balance, transaction=False))
+        if phase == "write":
+            check_http(port, BATCH, batch(use, FAILED_BATCH), 404, key)
+            data = check_http(port, BATCH, payload, 200, key)
+            if data["success"] != atomic or data["metadata"]["journals_created"] != 1:
+                raise AssertionError(data)
+            if not atomic and [r.get("status") for r in data["results"]] != [None, 404, 400, None]:
+                raise AssertionError(data)
+            receipt.write_text(json.dumps(data))
+        if check_http(port, BATCH, payload, 208, key) != json.loads(receipt.read_text()):
+            raise AssertionError("batch result changed on replay")
+        check_http(port, BATCH, batch(use, POST + POST), 409, key)
+        check_http(port, "/api/v1/fql", use + POST, 409, key)
+    result = request(port, use + balance)
+    if Decimal(result["results"][0]["value"]["value"]) != Decimal("20.02"):
+        raise AssertionError(result)
+
+
 def check_callers(binary, directory, backend, key):
     with server(binary, backend, directory, auth=True) as port:
         for caller in ("one", "two"):
             if keyed(port, key, "INVALID COMMAND;", credential=caller)[0] != 400:
                 raise AssertionError("bad syntax was accepted")
-            if keyed(port, key, FAILED_BATCH, credential=caller)[0] != 500:
+            if keyed(port, key, FAILED_BATCH, credential=caller)[0] != 404:
                 raise AssertionError("failed script was accepted")
             query = "GET 1 AS result;"
+            for expected in (200, 208):
+                check_http(port, BATCH, batch(query), expected, key + "-batch", caller)
             for expected in (200, 208):
                 actual, data = keyed(port, key, query, credential=caller)
                 if actual != expected:
@@ -238,11 +314,14 @@ def main():
         for backend in ("memory", "sqlite", "postgres"):
             check_probes(args.binary, backend)
             check_callers(args.binary, directory, backend, entity + "-deposit")
+        with server(args.binary, "memory", directory) as port:
+            check_batches(port, entity + "memory", args.phase, directory)
     for backend in ("sqlite", "postgres"):
         with server(args.binary, backend, directory) as port:
             if args.phase == "write":
                 exercise(port, entity)
             verify_retries(args, backend, directory, port, entity)
+            check_batches(port, entity + backend, args.phase, directory)
             result = request(port, f"USE ENTITY '{entity}'; GET balance(@bank, 2024-12-31) AS bank;")
             balance = Decimal(result["results"][0]["value"]["value"])
             expected = Decimal("10.01") * (4 + WORKERS // 2)
