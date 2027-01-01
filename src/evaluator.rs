@@ -183,19 +183,21 @@ impl ExpressionEvaluator {
         expression: &ast::Expression,
     ) -> Result<(String, DataValue), EvaluationError> {
         let value = self.evaluate_expression(context, expression)?;
-        let alias = match expression {
-            ast::Expression::UnaryExpression(expression) => match expression {
-                ast::UnaryExpression::Property { name: _, key } => key,
-                ast::UnaryExpression::Parameter(p) => p,
-                ast::UnaryExpression::Alias { source: _, alias } => alias,
-                ast::UnaryExpression::Identifier(id) => id,
-                _ => "expression",
-            },
-            ast::Expression::BinaryExpression(_) => "expression",
-            ast::Expression::VariadicExpression(_) => "expression",
-        };
-
+        let alias = Self::projection_name(expression).unwrap_or("expression");
         Ok((alias.to_string(), value))
+    }
+
+    pub(crate) fn projection_name(expression: &ast::Expression) -> Option<&str> {
+        use ast::UnaryExpression::*;
+        match expression {
+            ast::Expression::UnaryExpression(
+                Property { key: name, .. }
+                | Parameter(name)
+                | Alias { alias: name, .. }
+                | Identifier(name),
+            ) => Some(name),
+            _ => None,
+        }
     }
 
     fn evaluate_unary_expression(

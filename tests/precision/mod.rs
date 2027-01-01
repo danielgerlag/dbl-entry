@@ -561,3 +561,184 @@ backend_test!(
         }
     }
 );
+
+backend_test!(
+    get_projection_names,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        use dblentry::api::v1::mappers::map_execution_results;
+        run_batch(
+            exec,
+            ctx,
+            &format!("{OPEN_BOOKS} {DEPOSIT} CREATE ACCOUNT @empty ASSET;"),
+        );
+        let rows = run_batch(
+            exec,
+            ctx,
+            "GET balance(@bank,2024-01-01), balance(@empty,2024-01-01);
+             GET 15 AS a, 35 AS b;
+             GET 1, 2 AS expression, 3 AS expression_2;
+             GET 45 AS a;",
+        );
+        let raw = serde_json::to_value(map_execution_results(&rows)).unwrap();
+        let entries = raw["results"].as_array().unwrap();
+        assert_eq!(entries.len(), 8);
+        assert_eq!(entries[0]["name"], "expression");
+        assert_eq!(entries[1]["name"], "expression_2");
+        assert_money(&rows[0].variables["expression"], "100", "first balance");
+        assert_money(&rows[0].variables["expression_2"], "0", "second balance");
+        assert_eq!(rows[1].variables["a"], DataValue::Int(15));
+        assert_eq!(rows[1].variables["b"], DataValue::Int(35));
+        assert_eq!(rows[2].variables["expression_3"], DataValue::Int(1));
+        assert_eq!(rows[2].variables["expression"], DataValue::Int(2));
+        assert_eq!(rows[2].variables["expression_2"], DataValue::Int(3));
+        let bad = lexer::parse(&format!("{DEPOSIT} GET 15 AS a, 35 AS a;")).unwrap();
+        let err = exec.execute_script(ctx, &bad).unwrap_err();
+        assert!(err.to_string().contains("duplicate GET"), "{err}");
+        assert_money(
+            &run_batch(exec, ctx, CHECK_BANK)[0].variables["bank"],
+            "100",
+            "rollback",
+        );
+    }
+);
+
+backend_test!(
+    calendar_tokens_are_not_subtraction,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, OPEN_BOOKS);
+        for invalid in [
+            "2025-02-29",
+            "2024-00-01",
+            "2024-13-01",
+            "2024-04-31",
+            "2024-01-00",
+        ] {
+            for script in [
+                format!("GET {invalid} AS bad;"),
+                format!("GET balance(@bank,{invalid});"),
+                format!("{DEPOSIT} CREATE JOURNAL 2024-01-01, {invalid}, 'bad' DEBIT @bank, CREDIT @equity;"),
+            ] {
+                assert!(lexer::parse(&script).is_err(), "{script}");
+            }
+        }
+        let rows = run_batch(
+            exec,
+            ctx,
+            "GET 2024-02-29 AS leap, 2025 - 02 - 29 AS diff, balance(@bank,2024-12-31) AS bank;",
+        );
+        assert_eq!(
+            rows[0].variables["leap"],
+            DataValue::Date(
+                time::Date::from_calendar_date(2024, time::Month::February, 29).unwrap()
+            )
+        );
+        assert_eq!(rows[0].variables["diff"], DataValue::Int(1994));
+        assert_money(&rows[0].variables["bank"], "0", "no invalid posting");
+    }
+);
+
+backend_test!(
+    percentage_boolean_boundaries,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        for id in ["order", "or", "and", "as"] {
+            ctx.variables.insert(id.into(), DataValue::Int(5));
+        }
+        for keyword in ["end", "then", "else", "when"] {
+            ctx.variables.insert(keyword.into(), DataValue::Bool(true));
+            let rows = run_batch(
+                exec,
+                ctx,
+                &format!(
+                    "GET 30% > 10% AND {keyword} AS flag,
+                 CASE WHEN 30% > 10% AND {keyword} THEN 1 ELSE 0 END AS branch;"
+                ),
+            );
+            assert_eq!(
+                rows[0].variables["flag"],
+                DataValue::Bool(true),
+                "{keyword}"
+            );
+            assert_eq!(rows[0].variables["branch"], DataValue::Int(1), "{keyword}");
+        }
+        let branches = run_batch(
+            exec,
+            ctx,
+            "GET CASE(1)WHEN 1 THEN 2 END AS compact,
+                 CASE WHEN 30% > 10% AND then AND 0 < 17% or THEN -1 ELSE 0 END AS combined,
+                 CASE WHEN 30% > 10% AND then AND 0 < 17% and THEN (1) ELSE 0 END AS parens;",
+        );
+        assert_eq!(branches[0].variables["compact"], DataValue::Int(2));
+        assert_eq!(branches[0].variables["combined"], DataValue::Int(-1));
+        assert_eq!(branches[0].variables["parens"], DataValue::Int(1));
+        ctx.variables.insert(
+            "end".into(),
+            DataValue::Map([("enabled".into(), DataValue::Bool(true))].into()),
+        );
+        ctx.variables.insert("then".into(), DataValue::Int(5));
+        let rows = run_batch(
+            exec,
+            ctx,
+            "GET 30% > 10% AND 10% < 20% AS both,
+                 30% < 10% or 10% < 20% AS either,
+                 30% > 10% and (10% > 20%) AS neither,
+                 30% < 10% OR 10% > 20% AS none,
+                 17%5 AS rem, 17% order AS variable,
+                 17% or > 0 AS positive, 17% and * 2 AS doubled,
+                 17% or AS named, 17%and AS compact,
+                 30% > 10% AND as > 0 AS keyword,
+                 30% > 10% AND end.enabled AS property,
+                 30% > 10% AND then IS NULL AS missing,
+                 30% > 10% AND then IN [5] AS found,
+                 30% > 10% AND then + 1 = 6 AS arithmetic,
+                 17% or IN [2] AS member,
+                 17% or -2 AS diff, 17% and -2 AS other,
+                 0 < 17% or AS compared, 0 = 17% and -2 AS subtracted,
+                 CASE WHEN 0 < 17% or THEN 1 ELSE 0 END AS matched,
+                 CASE WHEN 0 < 17% or THEN -1 ELSE 0 END AS minus,
+                 CASE WHEN 0 < 17% and THEN (1) ELSE 0 END AS parens,
+                 CASE WHEN TRUE THEN 0 < 17% or END AS last,
+                 CASE WHEN TRUE THEN 0 < 17% or ELSE (FALSE) END AS middle,
+                 CASE 17% or WHEN 1 THEN 0 WHEN 2 THEN
+                     CASE WHEN 0 < 17% and THEN -1 ELSE 1 END ELSE 2 END AS nested,
+                 CASE WHEN TRUE THEN 17% or END AS branch,
+                 CASE WHEN FALSE THEN 0 ELSE 17% and END AS alternate,
+                 30% > 10% AND -2 < 0 AS negative,
+                 30% < 10% OR -2% <= -1% AS negative_pct;",
+        );
+        let vars = &rows[0].variables;
+        for (name, want) in [
+            ("both", true),
+            ("either", true),
+            ("neither", false),
+            ("none", false),
+            ("property", true),
+            ("missing", false),
+            ("found", true),
+            ("arithmetic", true),
+        ] {
+            assert_eq!(vars[name], DataValue::Bool(want), "{name}");
+        }
+        assert_eq!(vars["rem"], DataValue::Int(2));
+        for id in ["variable", "named", "compact"] {
+            assert_eq!(vars[id], DataValue::Int(2), "{id}");
+        }
+        assert_eq!(vars["doubled"], DataValue::Int(4));
+        assert_eq!(vars["compared"], DataValue::Bool(true));
+        assert_eq!(vars["subtracted"], DataValue::Bool(true));
+        assert_eq!(vars["matched"], DataValue::Int(1));
+        assert_eq!(vars["minus"], DataValue::Int(-1));
+        assert_eq!(vars["parens"], DataValue::Int(1));
+        assert_eq!(vars["last"], DataValue::Bool(true));
+        assert_eq!(vars["middle"], DataValue::Bool(true));
+        assert_eq!(vars["nested"], DataValue::Int(-1));
+        for id in ["diff", "other"] {
+            assert_eq!(vars[id], DataValue::Int(0), "{id}");
+        }
+        for id in ["branch", "alternate"] {
+            assert_eq!(vars[id], DataValue::Int(2), "{id}");
+        }
+        for id in ["positive", "keyword", "member", "negative", "negative_pct"] {
+            assert_eq!(vars[id], DataValue::Bool(true), "{id}");
+        }
+    }
+);

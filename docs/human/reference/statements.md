@@ -192,6 +192,8 @@ USE ENTITY 'Acme Corp';
 
 ## GET
 
+Within a single `GET`, aliases and other named fields must be unique. Unnamed expressions receive `expression`, `expression_2`, `expression_3` and so on, skipping names reserved by any named field in the same statement. Names may be reused in separate statements.
+
 Evaluates expressions and returns results.
 
 **Syntax:**

@@ -5,6 +5,9 @@ use peg::{error::ParseError, str::LineCol};
 use std::collections::BTreeMap;
 use time::{Date, Month};
 
+type Delimiters = &'static [&'static str];
+type Comparison = fn(Expression, Expression) -> Expression;
+
 peg::parser! {
     grammar fql() for str {
         use std::sync::Arc;
@@ -121,10 +124,15 @@ peg::parser! {
             = "''" { '\'' }
             / c:$([^ '\'' | '\n' | '\r']) { c.chars().next().unwrap() }
 
-        rule date() -> Date
-            = year:$(num()*<4,4>) "-" month:$(num()*<2,2>) "-" day:$(num()*<2,2>) {?
+        // Reserve compact calendar tokens even when calendar validation fails.
+        // Otherwise PEG backtracking interprets an invalid date as subtraction.
+        rule calendar_token() -> (&'input str, &'input str, &'input str)
+            = y:$(num()*<4,4>) "-" m:$(num()*<2,2>) "-" d:$(num()*<2,2>) { (y, m, d) }
 
-                let year = year.parse::<i32>().or(Err("invalid year")).unwrap();
+        rule date() -> Date
+            = parts:calendar_token() {?
+                let (year, month, day) = parts;
+                let year = year.parse::<i32>().or(Err("invalid year"))?;
                 let month = month.parse::<u8>().or(Err("invalid month"))?;
                 let day = day.parse::<u8>().or(Err("invalid day"))?;
 
@@ -139,6 +147,28 @@ peg::parser! {
 
         rule percentage() -> Literal
             = p:$("-"? num()+ ("." num()+)?) "%" { Literal::Percentage(Arc::from(p)) }
+
+        rule comparison() -> Comparison
+            = "=" { BinaryExpression::eq }
+            / ("<>" / "!=") { BinaryExpression::ne }
+            / "<=" { BinaryExpression::le }
+            / ">=" { BinaryExpression::ge }
+            / "<" { BinaryExpression::lt }
+            / ">" { BinaryExpression::gt }
+
+        rule operand_suffix()
+            = comparison() / kw_in() __* "[" / kw_is() __+ (kw_not() __+)? kw_null() !alpha_num()
+            / "+" / "-" / "*" / "/" / "^" / "%"
+
+        // A keyword-named remainder operand can also end the right side of
+        // a comparison (0 < 17% or AS ok). Require another operand after
+        // the connective. A bare negative number is subtraction, while a
+        // negative comparison can start the next Boolean condition.
+        rule logical_operand()
+            = !(kw_as() __+ ident() __* ("," / ";" / ![_]))
+              !(kw_in() __* "[" / kw_is() __+ (kw_not() __+)? kw_null() !alpha_num())
+              (alpha() / num() / "'" / "@" / "$" / "(" / "["
+               / "-" num()+ ("." num()+)? "%"? __* operand_suffix())
 
         // Adjacent identifiers are operands (17%end). Whitespace alone
         // does not end an expression: recognize the following clause too.
@@ -156,7 +186,7 @@ peg::parser! {
             = p:percentage() &percentage_boundary() { p }
             / r:real() { Literal::Real(r) }
             / d:date() { Literal::Date(d) }
-            / i:integer() { Literal::Integer(i) }
+            / !calendar_token() i:integer() { Literal::Integer(i) }
             / b:boolean() { Literal::Boolean(b) }
             / t:text() { Literal::Text(t) }
             / a:account_id() { Literal::Account(a) }
@@ -179,31 +209,65 @@ peg::parser! {
             = z:expression() _* kw_as() _* a:ident() { UnaryExpression::alias(z, a) }
             / expression()
 
+        rule delimiter(stops: Delimiters)
+            = word:$(kw_then() / kw_when() / kw_else() / kw_end()) !alpha_num() {?
+                if stops.iter().any(|s| word.eq_ignore_ascii_case(s)) { Ok(()) } else { Err("CASE delimiter") }
+            }
+
+        // Try the normal expression first, since CASE keywords can be
+        // variables. If it consumed the required delimiter as an operand
+        // after "% or" or "% and", retry this field with that boundary.
+        rule case_field(stops: Delimiters) -> Expression
+            = e:expression() &(__* delimiter(stops)) { e }
+            / e:expression_before(stops) &(__* delimiter(stops)) { e }
+
+        // The same identifier can occur earlier in the field. Treat it as
+        // a stop only where a complete clause can actually be parsed.
+        rule case_boundary(stops: Delimiters)
+            = &delimiter(stops) (then_clause() / when_expression() / else_expression() kw_end() / kw_end())
+
         // END terminates a CASE branch, but is also a legal variable name.
         rule case_result() -> Expression
             = p:percentage() &(__+ kw_end() !alpha_num()) { UnaryExpression::literal(p) }
-            / expression()
+            / case_field(&["END"])
 
+        rule then_result() -> Expression
+            // Prefer a complete ELSE branch over an apparent call to
+            // "else" or subtraction from it (ELSE (1) or ELSE -1).
+            = e:expression_before(&["ELSE"]) &(__+ else_expression() kw_end()) { e }
+            / e:case_result() { e }
+            / case_field(&["WHEN", "ELSE"])
+
+        #[cache]
+        rule then_clause() -> Expression
+            = kw_then() __+ value:then_result() __+ &((kw_when() / kw_else() / kw_end()) !alpha_num()) { value }
+
+        #[cache]
         rule when_expression() -> (Expression, Expression)
-            = kw_when() __+ when:expression() __+ kw_then() __+ then:case_result() __+ { (when, then) }
+            = kw_when() __+ when:case_field(&["THEN"]) __+ then:then_clause() { (when, then) }
 
+        #[cache]
         rule else_expression() -> Expression
             = kw_else() __+ else_:case_result() __+ { else_ }
 
-            #[cache_left_rec]
+        #[cache_left_rec]
         pub rule expression() -> Expression
+            = expression_before(&[])
+
+        rule expression_before(stops: Delimiters) -> Expression
             = precedence!{
                 a:(@) __* kw_and() __* b:@ { BinaryExpression::and(a, b) }
                 a:(@) __* kw_or() __* b:@ { BinaryExpression::or(a, b) }
                 --
                 kw_not() _* c:(@) { UnaryExpression::not(c) }
                 --
-                a:(@) __* "="  __* b:@ { BinaryExpression::eq(a, b) }
-                a:(@) __* ("<>" / "!=") __* b:@ { BinaryExpression::ne(a, b) }
-                a:(@) __* "<"  __* b:@ { BinaryExpression::lt(a, b) }
-                a:(@) __* "<=" __* b:@ { BinaryExpression::le(a, b) }
-                a:(@) __* ">"  __* b:@ { BinaryExpression::gt(a, b) }
-                a:(@) __* ">=" __* b:@ { BinaryExpression::ge(a, b) }
+                // A percentage ending a comparison can precede AND or OR.
+                // Outside a comparison those names remain modulo operands,
+                // including before subtraction or a CASE terminator.
+                a:(@) __* op:comparison() __* p:percentage() &(__+ (kw_and() / kw_or()) !alpha_num() __* !case_boundary(stops) logical_operand()) {
+                    op(a, UnaryExpression::literal(p))
+                }
+                a:(@) __* op:comparison() __* b:@ { op(a, b) }
                 a:(@) __* kw_in() __* b:@ { BinaryExpression::in_(a, b) }
                 --
                 a:(@) __* "+" __* b:@ { BinaryExpression::add(a, b) }
@@ -218,7 +282,7 @@ peg::parser! {
                 e:(@) __+ kw_is() _+ kw_null() { UnaryExpression::is_null(e) }
                 e:(@) __+ kw_is() _+ kw_not() _+ kw_null() { UnaryExpression::is_not_null(e) }
                 kw_with() __+ kw_rate() __+ r:ident() { UnaryExpression::rate(r) }
-                kw_case() __* mtch:expression()? __* when:when_expression()+ __* else_:else_expression()? __* kw_end() { CaseExpression::case(mtch, when, else_) }
+                kw_case() __* mtch:case_field(&["WHEN"])? __* when:when_expression()+ __* else_:else_expression()? __* kw_end() { CaseExpression::case(mtch, when, else_) }
                 kw_case() __* when:when_expression()+ __* else_:else_expression()? __* kw_end() { CaseExpression::case(None, when, else_) }
                 "$" name:ident() { UnaryExpression::parameter(name) }
                 l:literal() { UnaryExpression::literal(l) }
