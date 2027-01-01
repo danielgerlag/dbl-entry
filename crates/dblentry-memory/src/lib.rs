@@ -1,5 +1,6 @@
 use dblentry_core::decimal::SplitRatio;
 use dblentry_core::decimal::{add_amount, ExactSum};
+use dblentry_core::depletion::Holding;
 use dblentry_core::transactions::SessionLock;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -18,7 +19,7 @@ use dblentry_core::storage::AccrualMovements;
 use dblentry_core::storage::{StorageBackend, StorageError, TransactionId};
 use dblentry_core::{
     AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
-    JournalEntry, LedgerEntryCommand, Lot, LotItem, SetRateCommand, StatementTxn,
+    JournalEntry, LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn,
 };
 
 const DEFAULT_ENTITY: &str = "default";
@@ -207,9 +208,9 @@ impl StorageBackend for InMemoryStorage {
                 let edits = staged.entry(account_id.clone()).or_default();
                 match leg {
                     LedgerEntryCommand::Debit { amount, .. } => {
-                        edits.purchases.push(Lot {
+                        edits.purchases.push(LotItem {
                             date: command.date,
-                            units_remaining: *count,
+                            units: *count,
                             cost_per_unit: if count.is_zero() {
                                 Decimal::ZERO
                             } else {
@@ -217,12 +218,12 @@ impl StorageBackend for InMemoryStorage {
                                     StorageError::Other("invalid unit cost".into())
                                 })?
                             },
-                            journal_id: jid,
+                            total_cost: *amount,
                             dimensions: command.dimensions.clone(),
                         });
                     }
                     LedgerEntryCommand::Credit { .. } => {
-                        edits.credit(lots, *count)?;
+                        edits.deplete(lots, *count, &CostMethod::Fifo, &command.dimensions)?;
                     }
                 }
             }
@@ -494,12 +495,9 @@ impl StorageBackend for InMemoryStorage {
         let store = entity.lot_stores.get_mut(account_id).ok_or_else(|| {
             StorageError::Other(format!("Account @{} is not a unit account", account_id))
         })?;
-        let cost = match method {
-            CostMethod::Fifo => store.deplete_fifo_filtered(units, dimensions),
-            CostMethod::Lifo => store.deplete_lifo_filtered(units, dimensions),
-            CostMethod::Average => store.deplete_average_filtered(units, dimensions),
-        }
-        .map_err(StorageError::Other)?;
+        let mut edits = LotEdits::default();
+        let cost = edits.deplete(store, units, method, dimensions)?;
+        edits.apply(store);
         Ok(cost)
     }
 
@@ -860,54 +858,56 @@ fn dimensions_match_exact(
 /// has to walk or copy the existing holding.
 #[derive(Default)]
 struct LotEdits {
-    purchases: Vec<Lot>,
-    remaining: BTreeMap<usize, Decimal>,
+    purchases: Vec<LotItem>,
+    remaining: BTreeMap<usize, Holding>,
 }
 
 impl LotEdits {
-    fn credit(&mut self, store: &LotStoreData, mut units: Decimal) -> Result<(), StorageError> {
+    fn deplete(
+        &mut self,
+        store: &LotStoreData,
+        units: Decimal,
+        method: &CostMethod,
+        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
+    ) -> Result<Decimal, StorageError> {
+        let mut lots = Vec::new();
         for (id, lot) in store.lots.iter().chain(&self.purchases).enumerate() {
-            if units.is_zero() {
-                break;
+            let holding = self.remaining.get(&id).copied().unwrap_or(Holding {
+                units: lot.units,
+                cost: Some(lot.total_cost),
+            });
+            if holding.units > Decimal::ZERO && dimensions_match_exact(&lot.dimensions, dimensions)
+            {
+                lots.push((lot.date, (id, holding, lot.cost_per_unit)));
             }
-            let available = self
-                .remaining
-                .get(&id)
-                .copied()
-                .unwrap_or(lot.units_remaining);
-            if available <= Decimal::ZERO {
-                continue;
-            }
-            let take = available.min(units);
-            self.remaining.insert(id, add_amount(available, -take)?);
-            units = add_amount(units, -take)?;
         }
-        if !units.is_zero() {
-            return Err(StorageError::Other("Insufficient units".into()));
-        }
-        Ok(())
+        lots.sort_by_key(|l| l.0);
+        let sale = dblentry_core::depletion::plan(
+            lots.into_iter().map(|(_, lot)| lot).collect(),
+            units,
+            method,
+        )?;
+        self.remaining.extend(sale.remaining);
+        Ok(sale.cost)
     }
 
     fn apply(self, store: &mut LotStoreData) {
         store.lots.extend(self.purchases);
         for (id, remaining) in self.remaining {
-            store.lots[id].units_remaining = remaining;
+            store.lots[id].units = remaining.units;
+            store.lots[id].total_cost = remaining.cost.expect("memory lots have carrying amounts");
         }
     }
 }
 
 #[derive(Clone)]
 struct LotStoreData {
-    lots: Vec<Lot>,
+    lots: Vec<LotItem>,
 }
 
 impl LotStoreData {
     fn new() -> Self {
         Self { lots: Vec::new() }
-    }
-
-    fn total_units(&self) -> Decimal {
-        self.lots.iter().map(|l| l.units_remaining).sum()
     }
 
     fn total_units_filtered(
@@ -917,239 +917,21 @@ impl LotStoreData {
         let mut sum = ExactSum::default();
         for lot in &self.lots {
             if dimension.is_none_or(|filter| dimension_matches(&lot.dimensions, filter)) {
-                sum.push(lot.units_remaining);
+                sum.push(lot.units);
             }
         }
         sum.finish()
     }
 
-    fn open_lots(&self) -> Vec<LotItem> {
+    fn open_lots_filtered(&self, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Vec<LotItem> {
         self.lots
             .iter()
-            .filter(|l| l.units_remaining > Decimal::ZERO)
-            .map(|l| LotItem {
-                date: l.date,
-                units: l.units_remaining,
-                cost_per_unit: l.cost_per_unit,
-                total_cost: l.units_remaining * l.cost_per_unit,
-                dimensions: l.dimensions.clone(),
+            .filter(|lot| {
+                lot.units > Decimal::ZERO
+                    && dimension.is_none_or(|filter| dimension_matches(&lot.dimensions, filter))
             })
+            .cloned()
             .collect()
-    }
-
-    fn open_lots_filtered(&self, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Vec<LotItem> {
-        match dimension {
-            Some(filter) => self
-                .lots
-                .iter()
-                .filter(|l| {
-                    l.units_remaining > Decimal::ZERO && dimension_matches(&l.dimensions, filter)
-                })
-                .map(|l| LotItem {
-                    date: l.date,
-                    units: l.units_remaining,
-                    cost_per_unit: l.cost_per_unit,
-                    total_cost: l.units_remaining * l.cost_per_unit,
-                    dimensions: l.dimensions.clone(),
-                })
-                .collect(),
-            None => self.open_lots(),
-        }
-    }
-
-    fn deplete_fifo(&mut self, mut units: Decimal) -> Result<Decimal, String> {
-        let available = self.total_units();
-        if units > available {
-            return Err(format!(
-                "Insufficient units: need {}, have {}",
-                units, available
-            ));
-        }
-        let mut total_cost = Decimal::ZERO;
-        for lot in &mut self.lots {
-            if units <= Decimal::ZERO {
-                break;
-            }
-            let take = units.min(lot.units_remaining);
-            total_cost += take * lot.cost_per_unit;
-            lot.units_remaining -= take;
-            units -= take;
-        }
-        Ok(total_cost)
-    }
-
-    fn deplete_fifo_filtered(
-        &mut self,
-        mut units: Decimal,
-        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-    ) -> Result<Decimal, String> {
-        if dimensions.is_empty() {
-            return self.deplete_fifo(units);
-        }
-        let available: Decimal = self
-            .lots
-            .iter()
-            .filter(|l| dimensions_match_exact(&l.dimensions, dimensions))
-            .map(|l| l.units_remaining)
-            .sum();
-        if units > available {
-            return Err(format!(
-                "Insufficient units: need {}, have {}",
-                units, available
-            ));
-        }
-        let mut total_cost = Decimal::ZERO;
-        for lot in &mut self.lots {
-            if units <= Decimal::ZERO {
-                break;
-            }
-            if !dimensions_match_exact(&lot.dimensions, dimensions) {
-                continue;
-            }
-            let take = units.min(lot.units_remaining);
-            total_cost += take * lot.cost_per_unit;
-            lot.units_remaining -= take;
-            units -= take;
-        }
-        Ok(total_cost)
-    }
-
-    fn deplete_lifo(&mut self, mut units: Decimal) -> Result<Decimal, String> {
-        let available = self.total_units();
-        if units > available {
-            return Err(format!(
-                "Insufficient units: need {}, have {}",
-                units, available
-            ));
-        }
-        let mut total_cost = Decimal::ZERO;
-        for lot in self.lots.iter_mut().rev() {
-            if units <= Decimal::ZERO {
-                break;
-            }
-            let take = units.min(lot.units_remaining);
-            total_cost += take * lot.cost_per_unit;
-            lot.units_remaining -= take;
-            units -= take;
-        }
-        Ok(total_cost)
-    }
-
-    fn deplete_lifo_filtered(
-        &mut self,
-        mut units: Decimal,
-        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-    ) -> Result<Decimal, String> {
-        if dimensions.is_empty() {
-            return self.deplete_lifo(units);
-        }
-        let available: Decimal = self
-            .lots
-            .iter()
-            .filter(|l| dimensions_match_exact(&l.dimensions, dimensions))
-            .map(|l| l.units_remaining)
-            .sum();
-        if units > available {
-            return Err(format!(
-                "Insufficient units: need {}, have {}",
-                units, available
-            ));
-        }
-        let mut total_cost = Decimal::ZERO;
-        for lot in self.lots.iter_mut().rev() {
-            if units <= Decimal::ZERO {
-                break;
-            }
-            if !dimensions_match_exact(&lot.dimensions, dimensions) {
-                continue;
-            }
-            let take = units.min(lot.units_remaining);
-            total_cost += take * lot.cost_per_unit;
-            lot.units_remaining -= take;
-            units -= take;
-        }
-        Ok(total_cost)
-    }
-
-    fn deplete_average(&mut self, units: Decimal) -> Result<Decimal, String> {
-        let available = self.total_units();
-        if units > available {
-            return Err(format!(
-                "Insufficient units: need {}, have {}",
-                units, available
-            ));
-        }
-        let total_value: Decimal = self
-            .lots
-            .iter()
-            .map(|l| l.units_remaining * l.cost_per_unit)
-            .sum();
-        let avg_cost = if available > Decimal::ZERO {
-            total_value / available
-        } else {
-            Decimal::ZERO
-        };
-        let total_cost = (units * avg_cost).round_dp(2);
-
-        // Deplete proportionally from all lots
-        let mut remaining = units;
-        for lot in &mut self.lots {
-            if remaining <= Decimal::ZERO {
-                break;
-            }
-            let take = remaining.min(lot.units_remaining);
-            lot.units_remaining -= take;
-            remaining -= take;
-        }
-        Ok(total_cost)
-    }
-
-    fn deplete_average_filtered(
-        &mut self,
-        units: Decimal,
-        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-    ) -> Result<Decimal, String> {
-        if dimensions.is_empty() {
-            return self.deplete_average(units);
-        }
-        let available: Decimal = self
-            .lots
-            .iter()
-            .filter(|l| dimensions_match_exact(&l.dimensions, dimensions))
-            .map(|l| l.units_remaining)
-            .sum();
-        if units > available {
-            return Err(format!(
-                "Insufficient units: need {}, have {}",
-                units, available
-            ));
-        }
-        let total_value: Decimal = self
-            .lots
-            .iter()
-            .filter(|l| dimensions_match_exact(&l.dimensions, dimensions))
-            .map(|l| l.units_remaining * l.cost_per_unit)
-            .sum();
-        let avg_cost = if available > Decimal::ZERO {
-            total_value / available
-        } else {
-            Decimal::ZERO
-        };
-        let total_cost = (units * avg_cost).round_dp(2);
-
-        let mut remaining = units;
-        for lot in &mut self.lots {
-            if remaining <= Decimal::ZERO {
-                break;
-            }
-            if !dimensions_match_exact(&lot.dimensions, dimensions) {
-                continue;
-            }
-            let take = remaining.min(lot.units_remaining);
-            lot.units_remaining -= take;
-            remaining -= take;
-        }
-        Ok(total_cost)
     }
 
     fn split_filtered(
@@ -1160,16 +942,16 @@ impl LotStoreData {
         // Validate all results before mutating any lot, even outside a script.
         let mut changes = Vec::new();
         for lot in &mut self.lots {
-            if lot.units_remaining > Decimal::ZERO
+            if lot.units > Decimal::ZERO
                 && dimension.is_none_or(|filter| dimension_matches(&lot.dimensions, filter))
             {
-                let units = ratio.units(lot.units_remaining)?;
+                let units = ratio.units(lot.units)?;
                 let price = ratio.price(lot.cost_per_unit)?;
                 changes.push((lot, units, price));
             }
         }
         for (lot, units, price) in changes {
-            lot.units_remaining = units;
+            lot.units = units;
             lot.cost_per_unit = price;
         }
         Ok(())

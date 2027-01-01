@@ -43,6 +43,10 @@ impl ExactSum {
         self.0 >= wide(amount)
     }
 
+    pub(crate) fn equals(&self, amount: Decimal) -> bool {
+        self.0 == wide(amount)
+    }
+
     pub fn finish(self) -> Result<Decimal, StorageError> {
         decimal_value(&self.0.normalized().to_plain_string())
     }
@@ -100,4 +104,34 @@ impl SplitRatio {
         }
         Ok(result)
     }
+}
+
+/// Proportional lot allocation uses exact quotients when possible. Keep
+/// 18 fractional places for recurring shares, or more for finer inputs.
+pub(crate) fn proportional(
+    part: Decimal,
+    sold: Decimal,
+    total: Decimal,
+) -> Result<Decimal, StorageError> {
+    if sold == total {
+        return Ok(part);
+    }
+    if part == total {
+        return Ok(sold);
+    }
+    let numerator = wide(part) * wide(sold);
+    let quotient = &numerator / wide(total);
+    if let Ok(value) = decimal_value(&quotient.normalized().to_plain_string()) {
+        if wide(value) * wide(total) == numerator {
+            return Ok(value);
+        }
+    }
+    let scale = 18.max(part.scale()).max(sold.scale()).max(total.scale());
+    let rounded = quotient.with_scale_round(scale.into(), bigdecimal::RoundingMode::HalfEven);
+    let result = decimal_value(&rounded.normalized().to_plain_string())?;
+    if !part.is_zero() && (result.is_zero() || result == part) {
+        // A partial sale must not erase either side of a nonzero amount.
+        return Err(precision_error());
+    }
+    Ok(result)
 }
