@@ -69,7 +69,8 @@ jobs:
 
   docker:
     name: Docker Build
-    runs-on: ubuntu-latest
+    # Playwright 1.58 supports Ubuntu 24.04 for its Chromium dependencies.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - name: Build Docker image
