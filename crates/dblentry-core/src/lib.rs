@@ -4,6 +4,7 @@
 //! enabling pluggable storage implementations in separate crates.
 
 pub mod decimal;
+pub mod depletion;
 pub mod models;
 pub mod receipts;
 pub mod storage;

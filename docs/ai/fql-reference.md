@@ -317,8 +317,10 @@ Sells units from a unit-tracked account, depleting lots using the specified cost
 
 - **FIFO** (default): Depletes oldest lots first
 - **LIFO**: Depletes newest lots first
-- **AVERAGE**: Uses weighted average cost basis
-- **FOR clause**: Scopes depletion to lots matching the given dimensions. With hierarchical dimensions, depletes matching lots across sub-levels using FIFO ordering by date.
+- **AVERAGE** sells the same proportion of each matching lot. It computes the weighted cost from the remaining carrying amounts separately from the quantities. Recurring shares round half to even at 18 fractional places or finer for high-scale inputs. The last sale clears the full remaining cost.
+- **FOR** limits depletion to matching lots, including matching sub-levels of hierarchical dimensions.
+
+A sale or journal credit that exceeds the matching units fails without posting any legs or changing lots. Journal credits with units use FIFO. Use the lot's total cost for reconciliation because fractional units times the displayed price can differ by rounding.
 
 ```sql
 -- Sell 5 shares of AAPL using FIFO (default)

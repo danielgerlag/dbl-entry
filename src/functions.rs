@@ -597,9 +597,15 @@ impl ScalarFunction for CostBasis {
         let lots = self
             .storage
             .get_lots(context.get_entity_id(), account_id, dim.as_ref())?;
-        let total_cost: Decimal = lots.iter().map(|l| l.units * l.cost_per_unit).sum();
+        let mut total = dblentry_core::decimal::ExactSum::default();
+        for lot in lots {
+            total.push(lot.total_cost);
+        }
+        let total_cost = total.finish()?;
 
-        Ok(DataValue::Money(total_cost / units))
+        Ok(DataValue::Money(total_cost.checked_div(units).ok_or_else(
+            || EvaluationError::InvalidArgument("cost basis exceeds decimal precision".into()),
+        )?))
     }
 }
 
