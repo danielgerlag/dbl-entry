@@ -136,7 +136,17 @@ pub trait StorageBackend: Send + Sync {
         &self,
         entity_id: &str,
         command: &CreateJournalCommand,
-    ) -> Result<(), StorageError>;
+    ) -> Result<(), StorageError> {
+        self.post_journal(crate::sale::Posting::ordinary(entity_id, command))
+    }
+
+    /// Implementations must check the posting's lot action on each unit account.
+    fn post_journal(&self, _posting: crate::sale::Posting<'_>) -> Result<(), StorageError> {
+        Err(StorageError::Other(
+            "backend does not support journal postings".into(),
+        ))
+    }
+
     fn get_balance(
         &self,
         entity_id: &str,

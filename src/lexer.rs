@@ -242,7 +242,15 @@ peg::parser! {
             = name:ident() "." key:ident() { (name, key) }
 
         rule dimensions() -> BTreeMap<Arc<str>, Expression>
-            = x:dimension() ** (__* "," __*) { x.into_iter().collect() }
+            = pairs:dimension() ** (__* "," __*) {?
+                let mut dimensions = BTreeMap::new();
+                for (key, value) in pairs {
+                    if dimensions.insert(key, value).is_some() {
+                        return Err("unique dimension key");
+                    }
+                }
+                Ok(dimensions)
+            }
 
         rule dimension() -> (Arc<str>, Expression)
             = x:(name:ident() __* "=" __* value:expression() __* { (name, value) })

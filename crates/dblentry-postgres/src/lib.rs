@@ -21,9 +21,8 @@ use uuid::Uuid;
 
 use dblentry_core::storage::AccrualMovements;
 use dblentry_core::{
-    AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
-    LedgerEntryCommand, LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError,
-    TransactionId,
+    AccountExpression, AccountType, CostMethod, CreateRateCommand, DataValue, LedgerEntryCommand,
+    LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError, TransactionId,
 };
 
 pub const DEFAULT_POOL_SIZE: u32 = 8;
@@ -468,11 +467,8 @@ impl StorageBackend for PostgresStorage {
         }
     }
 
-    fn create_journal(
-        &self,
-        entity_id: &str,
-        command: &CreateJournalCommand,
-    ) -> Result<(), StorageError> {
+    fn post_journal(&self, posting: dblentry_core::sale::Posting<'_>) -> Result<(), StorageError> {
+        let (entity_id, command) = posting.details(self)?;
         command.validate_balance()?;
         // Also protect callers who continue a manual transaction after
         // a domain error (for example, a missing account on a later leg).
@@ -575,7 +571,7 @@ impl StorageBackend for PostgresStorage {
             if unit_rate_id.is_none() {
                 continue;
             }
-            match entry.lot_action()? {
+            match posting.lot_action(entry)? {
                 None => {}
                 Some(LotAction::Purchase {
                     units: unit_count,

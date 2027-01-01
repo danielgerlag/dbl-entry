@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 use dblentry_core::storage::AccrualMovements;
 use dblentry_core::{
-    AccountExpression, AccountType, CostMethod, CreateJournalCommand, CreateRateCommand, DataValue,
-    LotItem, SetRateCommand, StatementTxn, StorageBackend, StorageError, TransactionId,
+    AccountExpression, AccountType, CostMethod, CreateRateCommand, DataValue, LotItem,
+    SetRateCommand, StatementTxn, StorageBackend, StorageError, TransactionId,
 };
 
 // SQLite's SUM coerces decimal text to binary floating point. Keep the
@@ -484,11 +484,8 @@ impl StorageBackend for SqliteStorage {
         }
     }
 
-    fn create_journal(
-        &self,
-        entity_id: &str,
-        command: &CreateJournalCommand,
-    ) -> Result<(), StorageError> {
+    fn post_journal(&self, posting: dblentry_core::sale::Posting<'_>) -> Result<(), StorageError> {
+        let (entity_id, command) = posting.details(self)?;
         let _session = self.session.lock();
         self.require_entity(entity_id)?;
         command.validate_balance()?;
@@ -558,7 +555,7 @@ impl StorageBackend for SqliteStorage {
             if unit_rate_id.is_none() {
                 continue;
             }
-            match entry.lot_action()? {
+            match posting.lot_action(entry)? {
                 None => {}
                 Some(LotAction::Purchase {
                     units: unit_count,
@@ -1217,7 +1214,7 @@ impl StorageBackend for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dblentry_core::LedgerEntryCommand;
+    use dblentry_core::{CreateJournalCommand, LedgerEntryCommand};
     use std::collections::BTreeMap;
 
     #[test]
