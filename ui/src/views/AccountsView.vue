@@ -13,7 +13,7 @@
       <DataTable :value="accounts" stripedRows size="small" :loading="loading"
                  selectionMode="single" v-model:selection="selectedAccount">
         <template #empty>
-          <div class="empty-state">No accounts found. Create one to get started.</div>
+          <div class="empty-state">{{ loadFailed ? 'Could not load accounts.' : 'No accounts found. Create one to get started.' }}</div>
         </template>
         <Column field="account_id" header="Account" sortable />
         <Column field="debit" header="Debit" sortable>
@@ -83,7 +83,7 @@
 
 <script setup lang="ts">
 import { formatMoney } from '../lib/money'
-import { computed, ref, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, ref, onBeforeUnmount, watch } from 'vue'
 import { executeFql, executeFqlV1, errorMessage, getResultValue, escapeFql, type TrialBalanceItemDto, type StatementTxnDto } from '../api/client'
 import { useEntityStore } from '../stores/entity'
 import DataTable from 'primevue/datatable'
@@ -115,6 +115,8 @@ function formatDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
+const loadFailed = ref(false)
+let createRequest = 0
 let accountsRequest = 0
 let statementRequest = 0
 const validFilter = computed(() =>
@@ -130,21 +132,20 @@ watch([selectedAccount, stmtFrom, stmtTo, dimKey, dimValue], () => {
 
 async function loadAccounts() {
   const request = ++accountsRequest
-  accounts.value = []
   loading.value = true
-  selectedAccount.value = null
-  statement.value = []
   try {
     const today = formatDate(new Date())
     const resp = await executeFqlV1(`GET trial_balance(${today}) AS tb`, entityStore.activeEntity)
     if (request !== accountsRequest) return
     if (!resp.success) throw new Error(errorMessage(resp.error, 'Could not load accounts'))
     const tbVal = getResultValue(resp, 'tb')
-    if (tbVal && tbVal.type === 'trial_balance') {
-      accounts.value = tbVal.value
-    }
+    if (tbVal?.type !== 'trial_balance') throw new Error('Missing trial balance')
+    loadFailed.value = false
+    accounts.value = tbVal.value
+    selectedAccount.value = null
   } catch (e: any) {
     if (request !== accountsRequest) return
+    loadFailed.value = true
     toast.add({ severity: 'error', summary: 'Failed to load accounts', detail: e.message, life: 5000 })
   } finally {
     if (request === accountsRequest) loading.value = false
@@ -186,23 +187,38 @@ async function loadStatement() {
 }
 
 async function doCreate() {
-  if (!newId.value) return
+  const id = newId.value
+  const type = newType.value
+  if (!id) return
+  const request = ++createRequest
   try {
-    const response = await executeFql(`CREATE ACCOUNT @${newId.value} ${newType.value};`, entityStore.activeEntity)
+    const response = await executeFql(`CREATE ACCOUNT @${id} ${type};`, entityStore.activeEntity)
+    if (request !== createRequest) return
     if (!response.success) throw new Error(errorMessage(response.error, 'Could not create account'))
-    toast.add({ severity: 'success', summary: 'Account created', detail: `@${newId.value} (${newType.value})`, life: 3000 })
+    toast.add({ severity: 'success', summary: 'Account created', detail: `@${id} (${type})`, life: 3000 })
     showCreate.value = false
     newId.value = ''
     await loadAccounts()
   } catch (e: any) {
+    if (request !== createRequest) return
     toast.add({ severity: 'error', summary: 'Error', detail: e.message, life: 5000 })
   }
 }
 
-onBeforeUnmount(() => {
+function invalidateRequests() {
+  ++createRequest
   ++accountsRequest
   ++statementRequest
-})
-onMounted(loadAccounts)
-watch(() => entityStore.activeEntity, loadAccounts, { flush: 'sync' })
+}
+
+onBeforeUnmount(invalidateRequests)
+watch(() => entityStore.activeEntity, () => {
+  invalidateRequests()
+  accounts.value = []
+  loadFailed.value = false
+  selectedAccount.value = null
+  showCreate.value = false
+  newId.value = ''
+  void loadAccounts()
+}, { flush: 'sync', immediate: true })
 </script>

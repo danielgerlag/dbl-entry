@@ -34,7 +34,7 @@
             <label>Date</label>
             <DatePicker v-model="setRateDate" dateFormat="yy-mm-dd" showIcon />
           </div>
-          <Button label="Set" icon="pi pi-check" @click="doSetRate" />
+          <Button :disabled="saving" label="Set" icon="pi pi-check" @click="doSetRate" />
         </div>
         <div v-if="setMsg" :class="setMsg.startsWith('✓') ? 'card' : 'error-msg'" style="margin-top: 0.5rem;">
           {{ setMsg }}
@@ -61,6 +61,15 @@
     </div>
   </div>
 </template>
+
+<script lang="ts">
+import { shallowRef } from 'vue'
+
+// A save can outlive this view. Keep writes serialized across route changes
+// and notify the currently mounted lookup when a quote changes.
+const saving = shallowRef(false)
+const lastSaved = shallowRef<{ entity: string, id: string, date: string }>()
+</script>
 
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
@@ -126,18 +135,16 @@ async function doCreateRate() {
 
 async function doSetRate() {
   const entity = entityStore.activeEntity
-  const id = setRateId.value
+  const id = setRateId.value.trim()
   const value = setRateValue.value
-  if (!id || !value || !setRateDate.value) return
+  if (saving.value || !id || !value || !setRateDate.value) return
+  saving.value = true
+  setMsg.value = ''
   const date = formatDate(setRateDate.value)
   const request = ++saveRequest
   try {
     const resp = await executeFql(`SET RATE ${id} ${value} ${date};`, entity)
-    // A completed save can affect a current lookup even if a newer save was submitted.
-    if (resp.success && entityStore.activeEntity === entity && lookupId.value === id &&
-        lookupDate.value && formatDate(lookupDate.value) >= date) {
-      clearLookup()
-    }
+    if (resp.success) lastSaved.value = { entity, id, date }
     if (request !== saveRequest) return
     setMsg.value = resp.success ? `✓ Rate set: ${id} = ${value} on ${date}` : resp.error || 'Error'
     if (resp.success) toast.add({ severity: 'success', summary: 'Rate updated', detail: `${id} = ${value}`, life: 3000 })
@@ -145,8 +152,17 @@ async function doSetRate() {
     if (request !== saveRequest) return
     setMsg.value = e.message
     toast.add({ severity: 'error', summary: 'Failed to set rate', detail: e.message, life: 5000 })
+  } finally {
+    saving.value = false
   }
 }
+
+watch(lastSaved, saved => {
+  if (saved && entityStore.activeEntity === saved.entity && lookupId.value === saved.id &&
+      lookupDate.value && formatDate(lookupDate.value) >= saved.date) {
+    clearLookup()
+  }
+}, { flush: 'sync' })
 
 async function doLookup() {
   if (!lookupId.value || !lookupDate.value) return
