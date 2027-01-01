@@ -1,4 +1,5 @@
 use dblentry_core::depletion::Holding;
+mod inventory;
 mod receipts;
 use dblentry_core::decimal::SplitRatio;
 use dblentry_core::decimal::{add_amount, decimal_value};
@@ -189,6 +190,15 @@ impl PostgresStorage {
 
             ALTER TABLE lots ADD COLUMN IF NOT EXISTS remaining_cost TEXT;
 
+            CREATE TABLE IF NOT EXISTS lot_history (
+                lot_id BIGINT NOT NULL REFERENCES lots(id) ON DELETE CASCADE,
+                changed_on TEXT NOT NULL,
+                units_remaining TEXT NOT NULL,
+                cost_per_unit TEXT NOT NULL,
+                remaining_cost TEXT,
+                PRIMARY KEY (lot_id, changed_on)
+            );
+
             CREATE TABLE IF NOT EXISTS lot_dimensions (
                 lot_id BIGINT NOT NULL REFERENCES lots(id),
                 dimension_key TEXT NOT NULL,
@@ -279,97 +289,6 @@ fn data_value_to_str(dv: &DataValue) -> String {
         DataValue::TrialBalance(items) => format!("{:?}", items),
         DataValue::Lots(lots) => format!("{:?}", lots),
     }
-}
-
-fn deplete_selected(
-    client: &mut Client,
-    entity_id: &str,
-    account_id: &str,
-    units: Decimal,
-    method: &CostMethod,
-    dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-) -> Result<Decimal, StorageError> {
-    // All mutations lock in (date, id) order. Apply LIFO only after
-    // locking the complete set, including for dimension-filtered sales.
-    let lot_rows: Vec<(i64, String, String, Option<String>)> = if dimensions.is_empty() {
-        let query = "SELECT id, units_remaining, cost_per_unit, remaining_cost FROM lots
-                 WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0
-                 ORDER BY date ASC, id ASC FOR UPDATE";
-        let rows = client
-            .query(query, &[&entity_id, &account_id])
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        rows.iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
-            .collect()
-    } else {
-        // Build dimension filter: all dimension key/value pairs must match (prefix)
-        let dim_conditions: Vec<String> = dimensions.iter().enumerate().map(|(i, _)| {
-                let p1 = 3 + i * 3;
-                let p2 = 4 + i * 3;
-                let p3 = 5 + i * 3;
-                format!(
-                    "EXISTS (SELECT 1 FROM lot_dimensions ld{i} WHERE ld{i}.lot_id = lots.id AND ld{i}.dimension_key = ${p1} AND (ld{i}.dimension_value = ${p2} OR ld{i}.dimension_value LIKE ${p3} || '/%' ESCAPE '\\'))"
-                )
-            }).collect();
-
-        let query = format!(
-            "SELECT id, units_remaining, cost_per_unit, remaining_cost FROM lots
-                 WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0
-                   AND {}
-                 ORDER BY date ASC, id ASC FOR UPDATE",
-            dim_conditions.join(" AND ")
-        );
-
-        // Build params: entity_id + account_id + triples of (key, value, escaped_value)
-        let mut param_values: Vec<String> = Vec::new();
-        param_values.push(entity_id.to_string());
-        param_values.push(account_id.to_string());
-        for (k, v) in dimensions {
-            param_values.push(k.to_string());
-            let val = data_value_to_str(v);
-            param_values.push(val.clone());
-            param_values.push(escape_like(&val));
-        }
-        let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> = param_values
-            .iter()
-            .map(|s| s as &(dyn postgres::types::ToSql + Sync))
-            .collect();
-
-        let rows = client
-            .query(&query, &param_refs)
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        rows.iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
-            .collect()
-    };
-
-    let lots = lot_rows
-        .into_iter()
-        .map(|(id, qty, price, cost)| {
-            Ok((
-                id,
-                Holding {
-                    units: decimal_value(&qty)?,
-                    cost: cost.as_deref().map(decimal_value).transpose()?,
-                },
-                decimal_value(&price)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, StorageError>>()?;
-    let sale = dblentry_core::depletion::plan(lots, units, method)?;
-    for (id, holding) in sale.remaining {
-        let cost = holding.cost.map(|value| value.to_string());
-        let changed = client
-            .execute(
-                "UPDATE lots SET units_remaining=$1,remaining_cost=$2 WHERE id=$3",
-                &[&holding.units.to_string(), &cost, &id],
-            )
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        if changed != 1 {
-            return Err(StorageError::DatabaseError("Lot update failed".into()));
-        }
-    }
-    Ok(sale.cost)
 }
 
 impl StorageBackend for PostgresStorage {
@@ -517,6 +436,17 @@ impl StorageBackend for PostgresStorage {
         // Also protect callers who continue a manual transaction after
         // a domain error (for example, a missing account on a later leg).
         let guard = TransactionGuard::begin(self)?;
+        // Use the script lock order before taking the sequence counter.
+        // Direct unit journals must serialize with dated sales and splits too.
+        if command.ledger_entries.iter().any(|leg| {
+            matches!(
+                leg,
+                LedgerEntryCommand::Debit { units: Some(_), .. }
+                    | LedgerEntryCommand::Credit { units: Some(_), .. }
+            )
+        }) {
+            self.prepare_script(&[entity_id])?;
+        }
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let jid = Uuid::new_v4().to_string();
@@ -671,10 +601,11 @@ impl StorageBackend for PostgresStorage {
                 let unit_rate_id: Option<String> = unit_rate_row.and_then(|row| row.get(0));
 
                 if unit_rate_id.is_some() {
-                    deplete_selected(
+                    inventory::deplete_selected(
                         &mut client,
                         entity_id,
                         account_id,
+                        Some(command.date),
                         *unit_count,
                         &CostMethod::Fifo,
                         &command.dimensions,
@@ -1023,84 +954,20 @@ impl StorageBackend for PostgresStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Vec<LotItem>, StorageError> {
+        self.get_lots_at(entity_id, account_id, Date::MAX, dimension)
+    }
+
+    fn get_lots_at(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Date,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Vec<LotItem>, StorageError> {
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
 
-        type LotRow = (i64, String, String, String, Option<String>);
-        let lot_rows: Vec<LotRow> = match dimension {
-            Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
-                let escaped_dim_val_str = escape_like(&dim_val_str);
-                let rows = client
-                    .query(
-                        "SELECT l.id, l.date, l.units_remaining, l.cost_per_unit, l.remaining_cost FROM lots l
-                         WHERE l.entity_id = $1 AND l.account_id = $2 AND l.units_remaining::NUMERIC > 0
-                           AND EXISTS (
-                             SELECT 1 FROM lot_dimensions ld
-                             WHERE ld.lot_id = l.id AND ld.dimension_key = $3
-                               AND (ld.dimension_value = $4 OR ld.dimension_value LIKE $5 || '/%' ESCAPE '\\')
-                           )
-                         ORDER BY l.date ASC",
-                        &[&entity_id, &account_id, &dim_key.as_ref(), &dim_val_str, &escaped_dim_val_str],
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                rows.iter()
-                    .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
-                    .collect()
-            }
-            None => {
-                let rows = client
-                    .query(
-                        "SELECT l.id, l.date, l.units_remaining, l.cost_per_unit, l.remaining_cost FROM lots l
-                         WHERE l.entity_id = $1 AND l.account_id = $2 AND l.units_remaining::NUMERIC > 0
-                         ORDER BY l.date ASC",
-                        &[&entity_id, &account_id],
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                rows.iter()
-                    .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
-                    .collect()
-            }
-        };
-
-        let mut result = Vec::new();
-        for (lot_id, date_str, units_str, cpu_str, cost) in lot_rows {
-            let units = Decimal::from_str(&units_str)
-                .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
-            let cost_per_unit = Decimal::from_str(&cpu_str)
-                .map_err(|e| StorageError::DatabaseError(format!("Invalid decimal: {}", e)))?;
-
-            // Fetch dimensions for this lot
-            let mut dims = BTreeMap::new();
-            let dim_rows = client
-                .query(
-                    "SELECT dimension_key, dimension_value FROM lot_dimensions WHERE lot_id = $1",
-                    &[&lot_id],
-                )
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            for dim_row in &dim_rows {
-                let k: String = dim_row.get(0);
-                let v: String = dim_row.get(1);
-                dims.insert(
-                    Arc::from(k.as_str()),
-                    Arc::new(DataValue::String(Arc::from(v.as_str()))),
-                );
-            }
-
-            result.push(LotItem {
-                date: str_to_date(&date_str),
-                units,
-                cost_per_unit,
-                total_cost: Holding {
-                    units,
-                    cost: cost.as_deref().map(decimal_value).transpose()?,
-                }
-                .total(cost_per_unit)?,
-                dimensions: dims,
-            });
-        }
-
-        Ok(result)
+        inventory::read_lots(&mut client, entity_id, account_id, date, dimension)
     }
 
     fn get_total_units(
@@ -1109,40 +976,20 @@ impl StorageBackend for PostgresStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        self.get_total_units_at(entity_id, account_id, Date::MAX, dimension)
+    }
+
+    fn get_total_units_at(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Date,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Decimal, StorageError> {
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
 
-        let total_str: String = match dimension {
-            Some((dim_key, dim_val)) => {
-                let dim_val_str = data_value_to_str(dim_val);
-                let escaped_dim_val_str = escape_like(&dim_val_str);
-                let row = client
-                    .query_one(
-                        "SELECT COALESCE(SUM(l.units_remaining::NUMERIC), 0)::TEXT FROM lots l
-                         WHERE l.entity_id = $1 AND l.account_id = $2 AND l.units_remaining::NUMERIC > 0
-                           AND EXISTS (
-                             SELECT 1 FROM lot_dimensions ld
-                             WHERE ld.lot_id = l.id AND ld.dimension_key = $3
-                               AND (ld.dimension_value = $4 OR ld.dimension_value LIKE $5 || '/%' ESCAPE '\\')
-                           )",
-                        &[&entity_id, &account_id, &dim_key.as_ref(), &dim_val_str, &escaped_dim_val_str],
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                row.get(0)
-            }
-            None => {
-                let row = client
-                    .query_one(
-                        "SELECT COALESCE(SUM(l.units_remaining::NUMERIC), 0)::TEXT FROM lots l
-                         WHERE l.entity_id = $1 AND l.account_id = $2 AND l.units_remaining::NUMERIC > 0",
-                        &[&entity_id, &account_id],
-                    )
-                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-                row.get(0)
-            }
-        };
-
-        decimal_value(&total_str)
+        inventory::read_units(&mut client, entity_id, account_id, date, dimension)
     }
 
     fn deplete_lots(
@@ -1153,18 +1000,34 @@ impl StorageBackend for PostgresStorage {
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) -> Result<Decimal, StorageError> {
+        self.deplete_lots_at(entity_id, account_id, None, units, method, dimensions)
+    }
+
+    fn deplete_lots_at(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Option<Date>,
+        units: Decimal,
+        method: &CostMethod,
+        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
+    ) -> Result<Decimal, StorageError> {
         if self.pool.pinned().is_none() {
             return self.standalone(|| {
-                self.deplete_lots(entity_id, account_id, units, method, dimensions)
+                self.deplete_lots_at(entity_id, account_id, date, units, method, dimensions)
             });
         }
+        // Take the entity lock in a separate statement. At READ COMMITTED
+        // a blocked lot query can otherwise see a newer row with stale history.
+        self.prepare_script(&[entity_id])?;
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
 
-        deplete_selected(
+        inventory::deplete_selected(
             &mut client,
             entity_id,
             account_id,
+            date,
             units,
             method,
             dimensions,
@@ -1189,37 +1052,44 @@ impl StorageBackend for PostgresStorage {
         old_units: Decimal,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
+        self.split_lots_at(entity_id, account_id, None, new_units, old_units, dimension)
+    }
+
+    fn split_lots_at(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Option<Date>,
+        new_units: Decimal,
+        old_units: Decimal,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError> {
         let ratio = SplitRatio::new(new_units, old_units)?;
-        let (key, value) = dimension
-            .map(|(key, value)| (Some(key.as_ref()), data_value_to_str(value)))
-            .unwrap_or_default();
+        let filters = dimension.cloned().into_iter().collect();
         self.standalone(|| {
+            self.prepare_script(&[entity_id])?;
             let conn = self.pool.checkout()?;
             let mut client = conn.borrow_mut();
-            let rows = client.query(
-                "SELECT id, units_remaining, cost_per_unit FROM lots
-                 WHERE entity_id = $1 AND account_id = $2 AND units_remaining::NUMERIC > 0
-                   AND ($3::TEXT IS NULL OR EXISTS (
-                     SELECT 1 FROM lot_dimensions ld
-                     WHERE ld.lot_id = lots.id AND ld.dimension_key = $3
-                       AND (ld.dimension_value = $4 OR ld.dimension_value LIKE $5 || '/%' ESCAPE '\\')
-                   )) ORDER BY date ASC, id ASC FOR UPDATE",
-                &[&entity_id,&account_id,&key,&value,&escape_like(&value)]
-            ).map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            let mut ids = Vec::<i64>::new();
+            let lots =
+                inventory::selected_lots(&mut client, entity_id, account_id, date, &filters)?;
+            let mut ids = Vec::new();
             let mut units = Vec::new();
             let mut prices = Vec::new();
-            for row in rows {
-                ids.push(row.get(0));
-                units.push(ratio.units(decimal_value(row.get(1))?)?.to_string());
-                prices.push(ratio.price(decimal_value(row.get(2))?)?.to_string());
+            let mut costs = Vec::new();
+            for (id, holding, price) in lots {
+                // Materialize legacy basis before rounding the new unit price.
+                costs.push(holding.total(price)?.to_string());
+                ids.push(id);
+                units.push(ratio.units(holding.units)?.to_string());
+                prices.push(ratio.price(price)?.to_string());
             }
+            inventory::remember(&mut client, &ids, date)?;
             client
                 .execute(
-                    "UPDATE lots SET units_remaining = v.units, cost_per_unit = v.price
-                 FROM unnest($1::bigint[], $2::text[], $3::text[]) AS v(id, units, price)
+                    "UPDATE lots SET units_remaining = v.units, cost_per_unit = v.price, remaining_cost = v.cost
+                 FROM unnest($1::bigint[], $2::text[], $3::text[], $4::text[]) AS v(id, units, price, cost)
                  WHERE lots.id = v.id",
-                    &[&ids, &units, &prices],
+                    &[&ids, &units, &prices, &costs],
                 )
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             Ok(())

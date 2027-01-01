@@ -42,6 +42,7 @@ macro_rules! backend_test {
 }
 
 mod atomic;
+mod inventory;
 mod lot_costs;
 mod periods;
 mod postgres_pool;
@@ -2618,7 +2619,8 @@ fn setup_postgres() -> (StatementExecutor, ExecutionContext) {
         .expect("Failed to connect to PostgreSQL for cleanup");
     client
         .batch_execute(
-            "DROP TABLE IF EXISTS lot_dimensions CASCADE;
+            "DROP TABLE IF EXISTS lot_history CASCADE;
+             DROP TABLE IF EXISTS lot_dimensions CASCADE;
              DROP TABLE IF EXISTS lots CASCADE;
              DROP TABLE IF EXISTS ledger_entry_dimensions CASCADE;
              DROP TABLE IF EXISTS ledger_entries CASCADE;

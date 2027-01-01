@@ -312,6 +312,8 @@ DISTRIBUTE 2400
 
 Sells units from a unit-tracked account, depleting lots using a cost method and recording realized gain/loss.
 
+Sales and journal credits can only draw on units already purchased by the posting date. Post sales, credits and splits in chronological order for matching lots. The engine rejects an earlier change that would cross a later recorded change to those lots. Operations on the same day follow posting order. Inventory reports show end-of-day holdings.
+
 **Syntax:**
 
 ```sql
@@ -378,7 +380,7 @@ SELL 25 UNITS OF @stock_aapl AT 170 ON 2024-08-15
 
 ## SPLIT
 
-Records a stock split, adjusting all open lot units and cost basis proportionally.
+A split adjusts only lots acquired by its effective date and still open on that date. It preserves their carrying amount.
 
 **Syntax:**
 

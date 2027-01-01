@@ -226,7 +226,13 @@ impl StorageBackend for InMemoryStorage {
                         });
                     }
                     LedgerEntryCommand::Credit { .. } => {
-                        edits.deplete(lots, *count, &CostMethod::Fifo, &command.dimensions)?;
+                        edits.deplete(
+                            lots,
+                            Some(command.date),
+                            *count,
+                            &CostMethod::Fifo,
+                            &command.dimensions,
+                        )?;
                     }
                 }
             }
@@ -237,6 +243,7 @@ impl StorageBackend for InMemoryStorage {
                     .lot_stores
                     .get_mut(&account)
                     .expect("validated lot store"),
+                Some(command.date),
             );
         }
         let seq = self.next_sequence();
@@ -448,13 +455,23 @@ impl StorageBackend for InMemoryStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Vec<LotItem>, StorageError> {
+        self.get_lots_at(entity_id, account_id, Date::MAX, dimension)
+    }
+
+    fn get_lots_at(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Date,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Vec<LotItem>, StorageError> {
         let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
             .get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
         match entity.lot_stores.get(account_id) {
-            Some(store) => Ok(store.open_lots_filtered(dimension)),
+            Some(store) => Ok(store.open_lots_filtered(date, dimension)),
             None => Err(StorageError::Other(format!(
                 "Account @{} is not a unit account",
                 account_id
@@ -468,13 +485,23 @@ impl StorageBackend for InMemoryStorage {
         account_id: &str,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
+        self.get_total_units_at(entity_id, account_id, Date::MAX, dimension)
+    }
+
+    fn get_total_units_at(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Date,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<Decimal, StorageError> {
         let _session = self.session.lock();
         let entities = self.entities.read().unwrap();
         let entity = entities
             .get(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
         match entity.lot_stores.get(account_id) {
-            Some(store) => store.total_units_filtered(dimension),
+            Some(store) => store.total_units_filtered(date, dimension),
             None => Err(StorageError::Other(format!(
                 "Account @{} is not a unit account",
                 account_id
@@ -490,6 +517,18 @@ impl StorageBackend for InMemoryStorage {
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) -> Result<Decimal, StorageError> {
+        self.deplete_lots_at(entity_id, account_id, None, units, method, dimensions)
+    }
+
+    fn deplete_lots_at(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Option<Date>,
+        units: Decimal,
+        method: &CostMethod,
+        dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
+    ) -> Result<Decimal, StorageError> {
         let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
         let entity = entities
@@ -499,8 +538,8 @@ impl StorageBackend for InMemoryStorage {
             StorageError::Other(format!("Account @{} is not a unit account", account_id))
         })?;
         let mut edits = LotEdits::default();
-        let cost = edits.deplete(store, units, method, dimensions)?;
-        edits.apply(store);
+        let cost = edits.deplete(store, date, units, method, dimensions)?;
+        edits.apply(store, date);
         Ok(cost)
     }
 
@@ -522,6 +561,18 @@ impl StorageBackend for InMemoryStorage {
         old_units: Decimal,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
+        self.split_lots_at(entity_id, account_id, None, new_units, old_units, dimension)
+    }
+
+    fn split_lots_at(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+        date: Option<Date>,
+        new_units: Decimal,
+        old_units: Decimal,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Result<(), StorageError> {
         let ratio = SplitRatio::new(new_units, old_units)?;
         let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
@@ -531,7 +582,7 @@ impl StorageBackend for InMemoryStorage {
         let store = entity.lot_stores.get_mut(account_id).ok_or_else(|| {
             StorageError::Other(format!("Account @{} is not a unit account", account_id))
         })?;
-        store.split_filtered(ratio, dimension)
+        store.split_filtered(date, ratio, dimension)
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
@@ -869,18 +920,24 @@ impl LotEdits {
     fn deplete(
         &mut self,
         store: &LotStoreData,
+        date: Option<Date>,
         units: Decimal,
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
     ) -> Result<Decimal, StorageError> {
         let mut lots = Vec::new();
         for (id, lot) in store.lots.iter().chain(&self.purchases).enumerate() {
+            if date.is_some_and(|d| lot.date > d)
+                || !dimensions_match_exact(&lot.dimensions, dimensions)
+            {
+                continue;
+            }
+            store.check_date(id, date)?;
             let holding = self.remaining.get(&id).copied().unwrap_or(Holding {
                 units: lot.units,
                 cost: Some(lot.total_cost),
             });
-            if holding.units > Decimal::ZERO && dimensions_match_exact(&lot.dimensions, dimensions)
-            {
+            if holding.units > Decimal::ZERO {
                 lots.push((lot.date, (id, holding, lot.cost_per_unit)));
             }
         }
@@ -894,9 +951,10 @@ impl LotEdits {
         Ok(sale.cost)
     }
 
-    fn apply(self, store: &mut LotStoreData) {
+    fn apply(self, store: &mut LotStoreData, date: Option<Date>) {
         store.lots.extend(self.purchases);
         for (id, remaining) in self.remaining {
+            store.remember(id, date);
             store.lots[id].units = remaining.units;
             store.lots[id].total_cost = remaining.cost.expect("memory lots have carrying amounts");
         }
@@ -906,19 +964,58 @@ impl LotEdits {
 #[derive(Clone)]
 struct LotStoreData {
     lots: Vec<LotItem>,
+    // State just before the first change to a lot on each effective date.
+    history: BTreeMap<(usize, Date), LotItem>,
 }
 
 impl LotStoreData {
     fn new() -> Self {
-        Self { lots: Vec::new() }
+        Self {
+            lots: Vec::new(),
+            history: BTreeMap::new(),
+        }
+    }
+
+    fn remember(&mut self, id: usize, date: Option<Date>) {
+        if let Some(day) = date {
+            self.history
+                .entry((id, day))
+                .or_insert_with(|| self.lots[id].clone());
+        }
+    }
+
+    fn next_change(&self, id: usize, day: Date) -> Option<&LotItem> {
+        self.history
+            .range((Bound::Excluded((id, day)), Bound::Included((id, Date::MAX))))
+            .next()
+            .map(|(_, lot)| lot)
+    }
+
+    fn check_date(&self, id: usize, date: Option<Date>) -> Result<(), StorageError> {
+        if date.is_some_and(|day| self.next_change(id, day).is_some()) {
+            return Err(StorageError::Other(
+                "Cannot backdate inventory across a later lot change".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn at(&self, date: Date) -> impl Iterator<Item = &LotItem> {
+        self.lots
+            .iter()
+            .enumerate()
+            .filter(move |(_, lot)| lot.date <= date)
+            .map(move |(id, lot)| self.next_change(id, date).unwrap_or(lot))
+            .filter(|lot| lot.units > Decimal::ZERO)
     }
 
     fn total_units_filtered(
         &self,
+        date: Date,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<Decimal, StorageError> {
         let mut sum = ExactSum::default();
-        for lot in &self.lots {
+        for lot in self.at(date) {
             if dimension.is_none_or(|filter| dimension_matches(&lot.dimensions, filter)) {
                 sum.push(lot.units);
             }
@@ -926,34 +1023,44 @@ impl LotStoreData {
         sum.finish()
     }
 
-    fn open_lots_filtered(&self, dimension: Option<&(Arc<str>, Arc<DataValue>)>) -> Vec<LotItem> {
-        self.lots
-            .iter()
-            .filter(|lot| {
-                lot.units > Decimal::ZERO
-                    && dimension.is_none_or(|filter| dimension_matches(&lot.dimensions, filter))
-            })
+    fn open_lots_filtered(
+        &self,
+        date: Date,
+        dimension: Option<&(Arc<str>, Arc<DataValue>)>,
+    ) -> Vec<LotItem> {
+        let mut lots: Vec<_> = self
+            .at(date)
+            .filter(|lot| dimension.is_none_or(|filter| dimension_matches(&lot.dimensions, filter)))
             .cloned()
-            .collect()
+            .collect();
+        lots.sort_by_key(|lot| lot.date);
+        lots
     }
 
     fn split_filtered(
         &mut self,
+        date: Option<Date>,
         ratio: SplitRatio,
         dimension: Option<&(Arc<str>, Arc<DataValue>)>,
     ) -> Result<(), StorageError> {
         // Validate all results before mutating any lot, even outside a script.
         let mut changes = Vec::new();
-        for lot in &mut self.lots {
-            if lot.units > Decimal::ZERO
-                && dimension.is_none_or(|filter| dimension_matches(&lot.dimensions, filter))
+        for (id, lot) in self.lots.iter().enumerate() {
+            if date.is_some_and(|d| lot.date > d)
+                || dimension.is_some_and(|filter| !dimension_matches(&lot.dimensions, filter))
             {
+                continue;
+            }
+            self.check_date(id, date)?;
+            if lot.units > Decimal::ZERO {
                 let units = ratio.units(lot.units)?;
                 let price = ratio.price(lot.cost_per_unit)?;
-                changes.push((lot, units, price));
+                changes.push((id, units, price));
             }
         }
-        for (lot, units, price) in changes {
+        for (id, units, price) in changes {
+            self.remember(id, date);
+            let lot = &mut self.lots[id];
             lot.units = units;
             lot.cost_per_unit = price;
         }
