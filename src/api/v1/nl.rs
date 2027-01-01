@@ -53,12 +53,15 @@ pub struct NlState {
 }
 
 #[cfg(feature = "nl")]
-fn build_system_prompt(schema_state: &SchemaState, entity: Option<&str>) -> String {
+fn build_system_prompt(
+    schema_state: &SchemaState,
+    entity: Option<&str>,
+) -> Result<String, dblentry_core::StorageError> {
     let entity_id = entity.unwrap_or("default");
 
     let mut schema_info = String::new();
-    if schema_state.storage.entity_exists(entity_id) {
-        let accounts = schema_state.storage.list_accounts(entity_id);
+    if schema_state.storage.try_entity_exists(entity_id)? {
+        let accounts = schema_state.storage.try_list_accounts(entity_id)?;
         if !accounts.is_empty() {
             schema_info.push_str("\n## Current Accounts\n");
             for (id, acct_type) in &accounts {
@@ -69,14 +72,14 @@ fn build_system_prompt(schema_state: &SchemaState, entity: Option<&str>) -> Stri
                 ));
             }
         }
-        let rates = schema_state.storage.list_rates(entity_id);
+        let rates = schema_state.storage.try_list_rates(entity_id)?;
         if !rates.is_empty() {
             schema_info.push_str("\n## Current Rates\n");
             for r in &rates {
                 schema_info.push_str(&format!("- {}\n", r));
             }
         }
-        let entities = schema_state.storage.list_entities();
+        let entities = schema_state.storage.try_list_entities()?;
         if entities.len() > 1 {
             schema_info.push_str("\n## Entities\n");
             for e in &entities {
@@ -85,7 +88,7 @@ fn build_system_prompt(schema_state: &SchemaState, entity: Option<&str>) -> Stri
         }
     }
 
-    format!(
+    Ok(format!(
         r#"You are an FQL (Financial Query Language) code generator for DblEntry, a double-entry bookkeeping database.
 
 Your job is to translate natural language accounting instructions into valid FQL code.
@@ -102,7 +105,7 @@ RULES:
 {schema_info}"#,
         fql_reference = FQL_REFERENCE,
         schema_info = schema_info,
-    )
+    ))
 }
 
 #[cfg(feature = "nl")]
@@ -142,7 +145,7 @@ pub async fn nl_handler(
     }
 
     let entity = req.entity.clone();
-    let Ok(system_prompt) =
+    let Ok(Ok(system_prompt)) =
         tokio::task::spawn_blocking(move || build_system_prompt(&schema_state, entity.as_deref()))
             .await
     else {

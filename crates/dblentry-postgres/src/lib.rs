@@ -35,6 +35,22 @@ struct TransactionGuard<'a> {
     active: Option<TransactionId>,
 }
 
+impl<'a> TransactionGuard<'a> {
+    fn begin(storage: &'a PostgresStorage) -> Result<Self, StorageError> {
+        Ok(Self {
+            storage,
+            active: Some(storage.begin_transaction()?),
+        })
+    }
+
+    fn commit(mut self) -> Result<(), StorageError> {
+        self.storage
+            .commit_transaction(self.active.expect("active transaction"))?;
+        self.active = None;
+        Ok(())
+    }
+}
+
 impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.active.take() {
@@ -64,14 +80,9 @@ impl PostgresStorage {
         &self,
         operation: impl FnOnce() -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let id = self.begin_transaction()?;
-        let mut guard = TransactionGuard {
-            storage: self,
-            active: Some(id),
-        };
+        let guard = TransactionGuard::begin(self)?;
         let value = operation()?;
-        self.commit_transaction(id)?;
-        guard.active = None;
+        guard.commit()?;
         Ok(value)
     }
 
@@ -313,34 +324,38 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_entities(&self) -> Vec<Arc<str>> {
-        let Ok(conn) = self.pool.checkout() else {
-            return Vec::new();
-        };
+        self.try_list_entities().unwrap_or_default()
+    }
+
+    fn try_list_entities(&self) -> Result<Vec<Arc<str>>, StorageError> {
+        let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let rows = client
             .query("SELECT id FROM entities ORDER BY id", &[])
-            .unwrap_or_default();
-        rows.iter()
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        Ok(rows
+            .iter()
             .map(|row| {
                 let id: String = row.get(0);
                 Arc::from(id.as_str())
             })
-            .collect()
+            .collect())
     }
 
     fn entity_exists(&self, entity_id: &str) -> bool {
-        let Ok(conn) = self.pool.checkout() else {
-            return false;
-        };
+        self.try_entity_exists(entity_id).unwrap_or_default()
+    }
+
+    fn try_entity_exists(&self, entity_id: &str) -> Result<bool, StorageError> {
+        let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let result = client.query_one(
             "SELECT COUNT(*) > 0 FROM entities WHERE id = $1",
             &[&entity_id],
         );
-        match result {
-            Ok(row) => row.get(0),
-            Err(_) => false,
-        }
+        Ok(result
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+            .get(0))
     }
 
     fn create_account(
@@ -408,10 +423,10 @@ impl StorageBackend for PostgresStorage {
         entity_id: &str,
         command: &CreateJournalCommand,
     ) -> Result<(), StorageError> {
-        if self.pool.pinned().is_none() {
-            return self.standalone(|| self.create_journal(entity_id, command));
-        }
         command.validate_balance()?;
+        // Also protect callers who continue a manual transaction after
+        // a domain error (for example, a missing account on a later leg).
+        let guard = TransactionGuard::begin(self)?;
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let jid = Uuid::new_v4().to_string();
@@ -609,7 +624,8 @@ impl StorageBackend for PostgresStorage {
             }
         }
 
-        Ok(())
+        drop(client);
+        guard.commit()
     }
 
     fn get_balance(
@@ -881,44 +897,53 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)> {
-        let Ok(conn) = self.pool.checkout() else {
-            return Vec::new();
-        };
+        self.try_list_accounts(entity_id).unwrap_or_default()
+    }
+
+    fn try_list_accounts(
+        &self,
+        entity_id: &str,
+    ) -> Result<dblentry_core::storage::AccountList, StorageError> {
+        let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let rows = client
             .query(
                 "SELECT id, account_type FROM accounts WHERE entity_id = $1 ORDER BY id",
                 &[&entity_id],
             )
-            .unwrap_or_default();
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
-        rows.iter()
+        Ok(rows
+            .iter()
             .map(|row| {
                 let id: String = row.get(0);
                 let at: String = row.get(1);
                 (Arc::from(id.as_str()), str_to_account_type(&at))
             })
-            .collect()
+            .collect())
     }
 
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>> {
-        let Ok(conn) = self.pool.checkout() else {
-            return Vec::new();
-        };
+        self.try_list_rates(entity_id).unwrap_or_default()
+    }
+
+    fn try_list_rates(&self, entity_id: &str) -> Result<Vec<Arc<str>>, StorageError> {
+        let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let rows = client
             .query(
                 "SELECT DISTINCT id FROM rates WHERE entity_id = $1 ORDER BY id",
                 &[&entity_id],
             )
-            .unwrap_or_default();
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
-        rows.iter()
+        Ok(rows
+            .iter()
             .map(|row| {
                 let id: String = row.get(0);
                 Arc::from(id.as_str())
             })
-            .collect()
+            .collect())
     }
 
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
@@ -1293,36 +1318,29 @@ impl StorageBackend for PostgresStorage {
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
-        let Ok(conn) = self.pool.checkout() else {
-            return None;
-        };
+        self.try_get_unit_rate_id(entity_id, account_id)
+            .unwrap_or_default()
+    }
+
+    fn try_get_unit_rate_id(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+    ) -> Result<Option<Arc<str>>, StorageError> {
+        let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();
         let result = client.query_opt(
             "SELECT unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
             &[&entity_id, &account_id],
         );
-        match result {
-            Ok(Some(row)) => {
-                let val: Option<String> = row.get(0);
-                val.map(|s| Arc::from(s.as_str()))
-            }
-            _ => None,
-        }
+        Ok(result
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+            .and_then(|row| row.get::<_, Option<String>>(0))
+            .map(Arc::from))
     }
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {
-        let Ok(conn) = self.pool.checkout() else {
-            return false;
-        };
-        let mut client = conn.borrow_mut();
-        let result = client.query_opt(
-            "SELECT unit_rate_id IS NOT NULL FROM accounts WHERE entity_id = $1 AND id = $2",
-            &[&entity_id, &account_id],
-        );
-        match result {
-            Ok(Some(row)) => row.get::<_, bool>(0),
-            _ => false,
-        }
+        self.get_unit_rate_id(entity_id, account_id).is_some()
     }
 }
 

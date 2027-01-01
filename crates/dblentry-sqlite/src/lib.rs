@@ -326,19 +326,33 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn list_entities(&self) -> Vec<Arc<str>> {
+        self.try_list_entities().unwrap_or_default()
+    }
+
+    fn try_list_entities(&self) -> Result<Vec<Arc<str>>, StorageError> {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id FROM entities ORDER BY id").unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM entities ORDER BY id")
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
                 let id: String = row.get(0)?;
                 Ok(id)
             })
-            .unwrap();
-        rows.flatten().map(|id| Arc::from(id.as_str())).collect()
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        rows.map(|id| {
+            id.map(Arc::from)
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))
+        })
+        .collect()
     }
 
     fn entity_exists(&self, entity_id: &str) -> bool {
+        self.try_entity_exists(entity_id).unwrap_or_default()
+    }
+
+    fn try_entity_exists(&self, entity_id: &str) -> Result<bool, StorageError> {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let count: i64 = conn
@@ -347,8 +361,8 @@ impl StorageBackend for SqliteStorage {
                 params![entity_id],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
-        count > 0
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        Ok(count > 0)
     }
 
     fn create_account(
@@ -414,7 +428,12 @@ impl StorageBackend for SqliteStorage {
     ) -> Result<(), StorageError> {
         let _session = self.session.lock();
         command.validate_balance()?;
-        let conn = self.conn.lock().unwrap();
+        let mut connection = self.conn.lock().unwrap();
+        // rusqlite rolls an unreleased savepoint back on drop, even for
+        // direct calls without a surrounding script.
+        let conn = connection
+            .savepoint()
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let jid = Uuid::new_v4().to_string();
         let seq = Self::next_sequence(&conn)?;
         let date_str = date_to_str(command.date);
@@ -576,7 +595,8 @@ impl StorageBackend for SqliteStorage {
             }
         }
 
-        Ok(())
+        conn.commit()
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))
     }
 
     fn get_balance(
@@ -885,40 +905,56 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn list_accounts(&self, entity_id: &str) -> Vec<(Arc<str>, AccountType)> {
+        self.try_list_accounts(entity_id).unwrap_or_default()
+    }
+
+    fn try_list_accounts(
+        &self,
+        entity_id: &str,
+    ) -> Result<dblentry_core::storage::AccountList, StorageError> {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT id, account_type FROM accounts WHERE entity_id = ?1 ORDER BY id")
-            .unwrap();
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let rows = stmt
             .query_map(params![entity_id], |row| {
                 let id: String = row.get(0)?;
                 let at: String = row.get(1)?;
                 Ok((id, at))
             })
-            .unwrap();
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
         let mut result = Vec::new();
-        for (id, at) in rows.flatten() {
+        for row in rows {
+            let (id, at) = row.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
             result.push((Arc::from(id.as_str()), str_to_account_type(&at)));
         }
-        result
+        Ok(result)
     }
 
     fn list_rates(&self, entity_id: &str) -> Vec<Arc<str>> {
+        self.try_list_rates(entity_id).unwrap_or_default()
+    }
+
+    fn try_list_rates(&self, entity_id: &str) -> Result<Vec<Arc<str>>, StorageError> {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT DISTINCT id FROM rates WHERE entity_id = ?1 ORDER BY id")
-            .unwrap();
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         let rows = stmt
             .query_map(params![entity_id], |row| {
                 let id: String = row.get(0)?;
                 Ok(id)
             })
-            .unwrap();
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
 
-        rows.flatten().map(|id| Arc::from(id.as_str())).collect()
+        rows.map(|id| {
+            id.map(Arc::from)
+                .map_err(|e| StorageError::DatabaseError(e.to_string()))
+        })
+        .collect()
     }
 
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
@@ -1291,6 +1327,15 @@ impl StorageBackend for SqliteStorage {
     }
 
     fn get_unit_rate_id(&self, entity_id: &str, account_id: &str) -> Option<Arc<str>> {
+        self.try_get_unit_rate_id(entity_id, account_id)
+            .unwrap_or_default()
+    }
+
+    fn try_get_unit_rate_id(
+        &self,
+        entity_id: &str,
+        account_id: &str,
+    ) -> Result<Option<Arc<str>>, StorageError> {
         let _session = self.session.lock();
         let conn = self.conn.lock().unwrap();
         let result: Result<Option<String>, _> = conn.query_row(
@@ -1299,20 +1344,14 @@ impl StorageBackend for SqliteStorage {
             |row| row.get(0),
         );
         match result {
-            Ok(Some(id)) => Some(Arc::from(id.as_str())),
-            _ => None,
+            Ok(id) => Ok(id.map(Arc::from)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(StorageError::DatabaseError(e.to_string())),
         }
     }
 
     fn is_unit_account(&self, entity_id: &str, account_id: &str) -> bool {
-        let _session = self.session.lock();
-        let conn = self.conn.lock().unwrap();
-        let result: Result<bool, _> = conn.query_row(
-            "SELECT unit_rate_id IS NOT NULL FROM accounts WHERE entity_id = ?1 AND id = ?2",
-            params![entity_id, account_id],
-            |row| row.get(0),
-        );
-        result.unwrap_or(false)
+        self.get_unit_rate_id(entity_id, account_id).is_some()
     }
 }
 

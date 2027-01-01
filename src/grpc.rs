@@ -157,12 +157,14 @@ impl DblEntry for DblEntryService {
         _request: Request<pb::ListEntitiesRequest>,
     ) -> Result<Response<pb::ListEntitiesResponse>, Status> {
         let storage = self.storage.clone();
-        let entities: Vec<String> = tokio::task::spawn_blocking(move || storage.list_entities())
-            .await
-            .map_err(|_| Status::internal("entity worker failed"))?
-            .iter()
-            .map(|e| e.to_string())
-            .collect();
+        let entities: Vec<String> =
+            tokio::task::spawn_blocking(move || storage.try_list_entities())
+                .await
+                .map_err(|_| Status::internal("entity worker failed"))?
+                .map_err(|_| Status::internal("entity lookup failed"))?
+                .iter()
+                .map(|e| e.to_string())
+                .collect();
         Ok(Response::new(pb::ListEntitiesResponse { entities }))
     }
 

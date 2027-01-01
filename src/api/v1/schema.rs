@@ -100,7 +100,8 @@ fn get_function_info(name: &str) -> FunctionInfo {
 
 pub async fn schema_overview(Extension(schema_state): Extension<SchemaState>) -> impl IntoResponse {
     let storage = schema_state.storage;
-    let Ok(entities) = tokio::task::spawn_blocking(move || storage.list_entities()).await else {
+    let Ok(Ok(entities)) = tokio::task::spawn_blocking(move || storage.try_list_entities()).await
+    else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let entities: Vec<String> = entities.iter().map(|e| e.to_string()).collect();
@@ -123,54 +124,60 @@ pub async fn schema_entity(
     Extension(schema_state): Extension<SchemaState>,
     Path(entity_id): Path<String>,
 ) -> impl IntoResponse {
-    tokio::task::spawn_blocking(move || load_schema(schema_state, entity_id))
-        .await
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    tokio::task::spawn_blocking(move || {
+        load_schema(schema_state, entity_id)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn load_schema(schema_state: SchemaState, entity_id: String) -> axum::response::Response {
-    if !schema_state.storage.entity_exists(&entity_id) {
-        return (
+fn load_schema(
+    schema_state: SchemaState,
+    entity_id: String,
+) -> Result<axum::response::Response, dblentry_core::StorageError> {
+    if !schema_state.storage.try_entity_exists(&entity_id)? {
+        return Ok((
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
                 "success": false,
                 "error": format!("Entity not found: {}", entity_id)
             })),
         )
-            .into_response();
+            .into_response());
     }
 
     let accounts: Vec<AccountInfo> = schema_state
         .storage
-        .list_accounts(&entity_id)
+        .try_list_accounts(&entity_id)?
         .iter()
         .map(|(id, account_type)| {
             let id_str = id.to_string();
-            let is_unit = schema_state.storage.is_unit_account(&entity_id, &id_str);
+
             let unit_rate_id = schema_state
                 .storage
-                .get_unit_rate_id(&entity_id, &id_str)
+                .try_get_unit_rate_id(&entity_id, &id_str)?
                 .map(|r| r.to_string());
-            AccountInfo {
+            Ok(AccountInfo {
                 id: id_str,
                 account_type: format!("{:?}", account_type).to_lowercase(),
-                is_unit_account: is_unit,
+                is_unit_account: unit_rate_id.is_some(),
                 unit_rate_id,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, dblentry_core::StorageError>>()?;
 
     let rates: Vec<String> = schema_state
         .storage
-        .list_rates(&entity_id)
+        .try_list_rates(&entity_id)?
         .iter()
         .map(|r| r.to_string())
         .collect();
 
-    Json(serde_json::json!(EntitySchemaResponse {
+    Ok(Json(serde_json::json!(EntitySchemaResponse {
         entity_id,
         accounts,
         rates,
     }))
-    .into_response()
+    .into_response())
 }

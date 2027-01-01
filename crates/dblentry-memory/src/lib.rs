@@ -180,6 +180,53 @@ impl StorageBackend for InMemoryStorage {
         let _session = self.session.lock();
         command.validate_balance()?;
         let jid = Uuid::new_v4().as_u128();
+        let mut entities = self.entities.write().unwrap();
+        let entity = entities
+            .get_mut(entity_id)
+            .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
+
+        // Validate every leg before posting any. Stage changes only for
+        // affected lot stores, including repeated legs against the same lot.
+        let mut staged = BTreeMap::new();
+        for leg in &command.ledger_entries {
+            let (account_id, units) = match leg {
+                LedgerEntryCommand::Debit {
+                    account_id, units, ..
+                }
+                | LedgerEntryCommand::Credit {
+                    account_id, units, ..
+                } => (account_id, units),
+            };
+            if !entity.ledger_accounts.contains_key(account_id) {
+                return Err(StorageError::AccountNotFound(account_id.to_string()));
+            }
+            if let (Some(count), Some(lots)) = (units, entity.lot_stores.get(account_id)) {
+                let store = staged
+                    .entry(account_id.clone())
+                    .or_insert_with(|| lots.clone());
+                match leg {
+                    LedgerEntryCommand::Debit { amount, .. } => {
+                        store.add_lot(Lot {
+                            date: command.date,
+                            units_remaining: *count,
+                            cost_per_unit: if count.is_zero() {
+                                Decimal::ZERO
+                            } else {
+                                amount.checked_div(*count).ok_or_else(|| {
+                                    StorageError::Other("invalid unit cost".into())
+                                })?
+                            },
+                            journal_id: jid,
+                            dimensions: command.dimensions.clone(),
+                        });
+                    }
+                    LedgerEntryCommand::Credit { .. } => {
+                        store.deplete_fifo(*count).map_err(StorageError::Other)?;
+                    }
+                }
+            }
+        }
+        entity.lot_stores.extend(staged);
         let seq = self.next_sequence();
 
         let entry = JournalEntry {
@@ -192,62 +239,22 @@ impl StorageBackend for InMemoryStorage {
             created_at: time::OffsetDateTime::now_utc(),
         };
 
-        let mut entities = self.entities.write().unwrap();
-        let entity = entities
-            .get_mut(entity_id)
-            .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
-
         entity.journals.insert(jid, entry);
-
-        for ledger_entry in &command.ledger_entries {
-            match ledger_entry {
+        for leg in &command.ledger_entries {
+            let (id, amount) = match leg {
                 LedgerEntryCommand::Debit {
-                    account_id,
-                    amount,
-                    units,
-                } => {
-                    let ledger_account = entity
-                        .ledger_accounts
-                        .get_mut(account_id)
-                        .ok_or_else(|| StorageError::AccountNotFound(account_id.to_string()))?;
-                    ledger_account.add_entry(command.date, jid, *amount, &command.dimensions);
-                    if let Some(unit_count) = units {
-                        if let Some(lot_store) = entity.lot_stores.get_mut(account_id) {
-                            lot_store.add_lot(Lot {
-                                date: command.date,
-                                units_remaining: *unit_count,
-                                cost_per_unit: if *unit_count != Decimal::ZERO {
-                                    *amount / *unit_count
-                                } else {
-                                    Decimal::ZERO
-                                },
-                                journal_id: jid,
-                                dimensions: command.dimensions.clone(),
-                            });
-                        }
-                    }
-                }
+                    account_id, amount, ..
+                } => (account_id, *amount),
                 LedgerEntryCommand::Credit {
-                    account_id,
-                    amount,
-                    units,
-                } => {
-                    let ledger_account = entity
-                        .ledger_accounts
-                        .get_mut(account_id)
-                        .ok_or_else(|| StorageError::AccountNotFound(account_id.to_string()))?;
-                    ledger_account.add_entry(command.date, jid, -*amount, &command.dimensions);
-                    if let Some(unit_count) = units {
-                        if let Some(lot_store) = entity.lot_stores.get_mut(account_id) {
-                            lot_store
-                                .deplete_fifo(*unit_count)
-                                .map_err(StorageError::Other)?;
-                        }
-                    }
-                }
-            }
+                    account_id, amount, ..
+                } => (account_id, -*amount),
+            };
+            entity
+                .ledger_accounts
+                .get_mut(id)
+                .expect("validated above")
+                .add_entry(command.date, jid, amount, &command.dimensions);
         }
-
         Ok(())
     }
 
