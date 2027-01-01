@@ -4,6 +4,7 @@ use crate::{StorageError, TransactionId};
 /// A script holds the lock while its synchronous storage calls re-enter it.
 /// This also keeps standalone reads from seeing an uncommitted script.
 pub type SessionLock = parking_lot::ReentrantMutex<()>;
+pub type SessionGuard<'a> = parking_lot::ReentrantMutexGuard<'a, ()>;
 
 #[derive(Default)]
 pub struct SqlTransactions {

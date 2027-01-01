@@ -297,6 +297,10 @@ impl StorageBackend for PostgresStorage {
         None
     }
 
+    fn session_in_use_on_current_thread(&self) -> bool {
+        self.pool.pinned().is_some()
+    }
+
     fn prepare_script(&self, write_entities: &[&str]) -> Result<(), StorageError> {
         let conn = self.pool.checkout()?;
         let mut client = conn.borrow_mut();

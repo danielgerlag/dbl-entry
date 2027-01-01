@@ -4,7 +4,7 @@ DblEntry provides full **ACID transaction** support — atomicity, consistency, 
 
 ## Explicit Transactions
 
-Use `BEGIN`, `COMMIT`, and `ROLLBACK` to control transaction boundaries:
+Submit `BEGIN` and its matching `COMMIT` or `ROLLBACK` in the same script. A commit keeps the block’s changes in the batch. A later error still rolls back the entire batch.
 
 ```sql
 BEGIN;
@@ -20,7 +20,7 @@ CREATE JOURNAL 2024-01-15, 50, 'Transfer fee'
 COMMIT;
 ```
 
-If anything goes wrong, roll back:
+Use `ROLLBACK` to discard a block and continue the batch.
 
 ```sql
 BEGIN;
@@ -48,17 +48,38 @@ CREATE JOURNAL 2024-01-01, 1000, 'Deposit'
 
 If the journal creation fails (e.g., `@equity` doesn't exist), the account creation is also rolled back.
 
+## Interactive Rust transactions
+
+Use `StatementExecutor::execute_script` for complete FQL scripts. Passing a transaction boundary to `StatementExecutor::execute` on its own returns an error.
+
+If you need to inspect results between statements, use a scoped handle. The following example assumes the accounts already exist.
+
+```rust
+let mut tx = executor.begin_transaction(&mut context)?;
+let statements = dblentry::lexer::parse(
+    "CREATE JOURNAL 2024-01-15, 1000, 'Transfer' DEBIT @checking, CREDIT @savings;
+     GET balance(@checking, 2024-01-15) AS current_balance;",
+)?;
+tx.execute(&statements[0])?;
+let result = tx.execute(&statements[1])?;
+println!("{result}");
+tx.commit()?;
+```
+
+Call `tx.rollback()` to cancel. Dropping the handle also rolls back, including when `?` returns early. A failed write leaves earlier statements pending if you handle the error and continue. The caller’s context updates only on commit.
+
+Keep the handle on one thread and use it for all operations in the transaction. Independent calls through the executor on that thread return an error while the session is open. Other threads sharing a memory or SQLite store wait for the session to end. Finish the transaction before waiting for those threads. PostgreSQL uses separate pooled connections.
+
 ## Guarantees
 
 | Property | Guarantee |
 |----------|-----------|
 | **Atomicity** | All statements in a transaction succeed or all are rolled back |
 | **Consistency** | Debits always equal credits; account types are enforced |
-| **Isolation** | Concurrent access is serialized (single-writer model) |
+| **Isolation** | Memory and SQLite serialize sessions. PostgreSQL isolates concurrent sessions in the database. |
 | **Durability** | Committed transactions persist (depends on storage backend) |
 
 ## Error Handling
 
-- If a statement fails inside an implicit transaction, the **entire batch** is rolled back
-- If a statement fails inside an explicit transaction, the transaction remains open — you must explicitly `COMMIT` or `ROLLBACK`
-- Calling `COMMIT` or `ROLLBACK` without an active transaction returns an error
+- An error anywhere in a script rolls back the entire batch, including completed explicit blocks.
+- Nested or unfinished explicit blocks and unmatched `COMMIT` or `ROLLBACK` commands return errors.

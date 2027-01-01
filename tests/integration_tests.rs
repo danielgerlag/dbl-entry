@@ -548,7 +548,7 @@ fn test_parse_errors() {
 fn test_transaction_commit() {
     let (exec, mut ctx) = setup();
 
-    let results = execute_script(
+    let results = run_batch(
         &exec,
         &mut ctx,
         "
@@ -584,7 +584,7 @@ fn test_transaction_rollback() {
     );
 
     // Begin, create journal, then rollback
-    execute_script(
+    run_batch(
         &exec,
         &mut ctx,
         "
@@ -1606,7 +1606,7 @@ fn test_complex_transaction_atomicity() {
     }
 
     // Explicit transaction: BEGIN, multiple ops, COMMIT
-    execute_script(
+    run_batch(
         &exec,
         &mut ctx,
         "

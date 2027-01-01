@@ -60,6 +60,13 @@ pub trait StorageBackend: Send + Sync {
         Some(self.session_lock())
     }
 
+    /// Re-entry is reserved for operations inside the owning executor session.
+    /// Pooled stores should check whether this thread has a pinned connection.
+    fn session_in_use_on_current_thread(&self) -> bool {
+        self.script_lock()
+            .is_some_and(|lock| lock.is_owned_by_current_thread())
+    }
+
     /// Opt in when CREATE, SET and SPLIT validate or stage all changes
     /// before applying them. The executor holds this lock across evaluation
     /// and the single storage operation instead of creating a full snapshot.
@@ -157,6 +164,8 @@ pub trait StorageBackend: Send + Sync {
         Ok(self.list_rates(entity_id))
     }
 
+    /// Low-level boundary for a caller that owns the session. Hold script_lock
+    /// (when present) through commit or rollback and stay on the same thread.
     fn begin_transaction(&self) -> Result<TransactionId, StorageError>;
     fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError>;
     fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), StorageError>;

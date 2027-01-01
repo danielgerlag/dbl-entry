@@ -296,14 +296,10 @@ backend_test!(
             );
             assert_money(&result.variables["basis"], tiny, "basis after failed sale");
         }
-        exec.execute(ctx, &lexer::parse("BEGIN").unwrap()[0])
-            .unwrap();
-        let outer = ctx.transaction_id;
-        assert!(exec.execute(ctx, &sale("10", "cash")).is_err());
-        assert_eq!(ctx.transaction_id, outer);
-        exec.execute(ctx, &sale(tiny, "cash")).unwrap();
-        exec.execute(ctx, &lexer::parse("ROLLBACK").unwrap()[0])
-            .unwrap();
+        let mut tx = exec.begin_transaction(ctx).unwrap();
+        assert!(tx.execute(&sale("10", "cash")).is_err());
+        tx.execute(&sale(tiny, "cash")).unwrap();
+        tx.rollback().unwrap();
         // Rolling back the caller's transaction restores the successfully sold lot.
         exec.execute(ctx, &sale(tiny, "cash")).unwrap();
         let result = run_batch(exec, ctx, "GET units(@fund, 2024-01-03) AS remaining");
