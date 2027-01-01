@@ -467,3 +467,97 @@ backend_test!(
         );
     }
 );
+
+backend_test!(
+    strict_posting_conditions,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, OPEN_BOOKS);
+        for condition in [
+            "balance(@bank,2024-01-01)",
+            "NULL",
+            "$eligible",
+            "NOT 1",
+            "TRUE AND 1",
+            "FALSE AND 1",
+            "TRUE OR 'yes'",
+            "FALSE OR 'yes'",
+            "(balance(@bank,2024-01-01) * '2') IS NULL",
+            "(TRUE - 2) IS NULL",
+            "(1.0 + TRUE) IS NULL",
+        ] {
+            let sql = format!(
+                "{DEPOSIT} CREATE JOURNAL 2024-01-02,
+                CASE WHEN {condition} THEN 10 ELSE 999 END, 'test' DEBIT @bank, CREDIT @equity;"
+            );
+            let err = exec
+                .execute_script(ctx, &lexer::parse(&sql).unwrap())
+                .expect_err(condition);
+            assert!(
+                matches!(
+                    err,
+                    dblentry::evaluator::EvaluationError::InvalidType
+                        | dblentry::evaluator::EvaluationError::UnknownIdentifier(_)
+                ),
+                "{condition}: {err}"
+            );
+            assert_money(
+                &run_batch(exec, ctx, CHECK_BANK)[0].variables["bank"],
+                "0",
+                condition,
+            );
+        }
+        ctx.variables
+            .insert("eligible".into(), DataValue::Bool(true));
+        let rows = run_batch(
+            exec,
+            ctx,
+            "GET CASE WHEN $eligible AND NULL IS NULL THEN 10 ELSE 0 END AS val,
+            CASE WHEN FALSE THEN 1 END IS NULL AS absent;",
+        );
+        assert_eq!(rows[0].variables["val"], DataValue::Int(10));
+        assert_eq!(rows[0].variables["absent"], DataValue::Bool(true));
+    }
+);
+
+backend_test!(
+    exact_fractional_powers,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, OPEN_BOOKS);
+        for expr in [
+            "(-4.0) ^ 0.5",
+            "2.0 ^ 0.5",
+            "2 ^ 0.0000000000000000000000000001",
+            "4.0 ^ 100.5",
+            "9.0 ^ -0.5",
+        ] {
+            let sql = format!(
+                "{DEPOSIT} CREATE JOURNAL 2024-01-02, {expr}, 'power' DEBIT @bank, CREDIT @equity;"
+            );
+            exec.execute_script(ctx, &lexer::parse(&sql).unwrap())
+                .expect_err(expr);
+            assert_money(
+                &run_batch(exec, ctx, CHECK_BANK)[0].variables["bank"],
+                "0",
+                expr,
+            );
+        }
+        run_batch(exec,ctx,"CREATE JOURNAL 2024-01-01, 100000000.0 * (4.0 ^ 0.5), 'root' DEBIT @bank, CREDIT @equity;");
+        assert_money(
+            &run_batch(exec, ctx, CHECK_BANK)[0].variables["bank"],
+            "200000000",
+            "scaled square root",
+        );
+        for (expr, want) in [
+            ("0.04 ^ 0.5", "0.2"),
+            ("4 ^ -0.5", "0.5"),
+            ("16 ^ 0.75", "8"),
+            ("(-32) ^ 0.2", "-2"),
+            ("(-32) ^ 0.4", "4"),
+            ("0 ^ 0.5", "0"),
+            ("(-4.0) ^ 2.0", "16"),
+        ] {
+            let rows = run_batch(exec, ctx, &format!("GET {expr} AS amount;"));
+            assert_money(&rows[0].variables["amount"], want, expr);
+        }
+    }
+);
