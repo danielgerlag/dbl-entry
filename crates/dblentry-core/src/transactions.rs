@@ -4,6 +4,7 @@ use crate::{StorageError, TransactionId};
 /// A script holds the lock while its synchronous storage calls re-enter it.
 /// This also keeps standalone reads from seeing an uncommitted script.
 pub type SessionLock = parking_lot::ReentrantMutex<()>;
+pub type SessionGuard<'a> = parking_lot::ReentrantMutexGuard<'a, ()>;
 
 #[derive(Default)]
 pub struct SqlTransactions {
@@ -13,6 +14,10 @@ pub struct SqlTransactions {
 impl SqlTransactions {
     pub fn is_active(&self) -> bool {
         !self.stack.is_empty()
+    }
+
+    pub fn is_current(&self, id: TransactionId) -> bool {
+        self.stack.last() == Some(&id)
     }
 
     pub fn begin(
@@ -38,7 +43,7 @@ impl SqlTransactions {
         commit: bool,
         execute: impl FnOnce(&str) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        if self.stack.last() != Some(&id) {
+        if !self.is_current(id) {
             return Err(StorageError::NoActiveTransaction);
         }
         // ROLLBACK TO leaves the named savepoint active on both engines.

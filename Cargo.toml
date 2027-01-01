@@ -49,6 +49,7 @@ uuid = { version = "1.4.0", features = ["v4"] }
 tonic-build = "0.10"
 
 [dev-dependencies]
+rusqlite = "0.31"
 criterion = { version = "0.5", features = ["html_reports"] }
 dblentry-sqlite = { path = "crates/dblentry-sqlite" }
 dblentry-postgres = { path = "crates/dblentry-postgres" }

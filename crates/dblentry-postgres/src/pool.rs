@@ -89,6 +89,11 @@ impl Connections {
         ACTIVE.with_borrow(|active| active.get(&self.id).cloned())
     }
 
+    pub fn is_current(&self, id: TransactionId) -> bool {
+        self.pinned()
+            .is_some_and(|session| session.borrow().transactions.is_current(id))
+    }
+
     pub fn checkout(&self) -> Result<Checkout, StorageError> {
         if let Some(session) = self.pinned() {
             return Ok(session);

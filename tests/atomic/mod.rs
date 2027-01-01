@@ -15,13 +15,11 @@ backend_test!(
             let result = run_batch(exec, ctx, CHECK_BANK);
             assert_money(&result[0].variables["bank"], "0", sql);
         }
-        execute_script(exec, ctx, "BEGIN;");
-        let id = ctx.transaction_id;
-        execute_script(exec, ctx, DEPOSIT);
+        let mut tx = exec.begin_transaction(ctx).unwrap();
+        tx.execute(&lexer::parse(DEPOSIT).unwrap()[0]).unwrap();
         let fail = lexer::parse(&DEPOSIT.replace("@equity", "@missing")).unwrap();
-        assert!(exec.execute(ctx, &fail[0]).is_err());
-        assert_eq!(ctx.transaction_id, id);
-        execute_script(exec, ctx, "COMMIT;");
+        assert!(tx.execute(&fail[0]).is_err());
+        tx.commit().unwrap();
         let result = run_batch(exec, ctx, CHECK_BANK);
         assert_money(
             &result[0].variables["bank"],
@@ -171,6 +169,18 @@ fn postgres_timeout_cannot_acknowledge_an_aborted_transaction() {
             "{error}"
         );
     }
+    // GET must isolate a real SQL failure in a savepoint. The earlier
+    // creation can still be committed by the interactive caller.
+    let kept = uuid::Uuid::new_v4().simple().to_string();
+    let mut manual = exec.begin_transaction(&mut ctx).unwrap();
+    manual
+        .execute(&lexer::parse(&format!("CREATE ENTITY '{kept}'")).unwrap()[0])
+        .unwrap();
+    let query = lexer::parse("GET account_count() AS count").unwrap();
+    assert!(manual.execute(&query[0]).is_err());
+    manual.commit().unwrap();
+    assert!(storage.entity_exists(&kept));
+
     // Even if the low-level caller ignores an SQL failure, COMMIT must fail.
     let tx = storage.begin_transaction().unwrap();
     assert!(storage
@@ -181,4 +191,237 @@ fn postgres_timeout_cannot_acknowledge_an_aborted_transaction() {
     assert!(!storage.entity_exists(&name));
     run_batch(&exec, &mut ctx, &format!("CREATE ENTITY '{name}';"));
     assert!(storage.entity_exists(&name));
+}
+
+backend_test!(
+    manual_rollback_isolates_independent_callers,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        use std::{sync::mpsc, time::Duration};
+
+        run_batch(exec, ctx, OPEN_BOOKS);
+        let mut other = ctx.clone();
+        run_batch(
+            exec,
+            &mut other,
+            &format!("CREATE ENTITY 'independent'; USE ENTITY 'independent'; {OPEN_BOOKS}"),
+        );
+        let mut reader = ctx.clone();
+        let mut tx = exec.begin_transaction(ctx).unwrap();
+        tx.execute(&lexer::parse(DEPOSIT).unwrap()[0]).unwrap();
+        let check = lexer::parse(CHECK_BANK).unwrap();
+        let pending = tx.execute(&check[0]).unwrap();
+        assert_money(
+            &pending.variables["bank"],
+            "100",
+            "owner can read pending deposit",
+        );
+
+        // Neither a reentrant store lock nor a thread-pinned connection
+        // authorizes an independent context on this same thread.
+        assert!(exec.execute(&mut reader, &check[0]).is_err());
+        assert!(exec
+            .execute_script(&mut other, &lexer::parse(DEPOSIT).unwrap())
+            .is_err());
+        assert!(exec.begin_transaction(&mut other).is_err());
+        assert!(exec.try_list_entities().is_err());
+
+        std::thread::scope(|scope| {
+            let (ready, started) = mpsc::sync_channel(0);
+            let (done, finished) = mpsc::channel();
+            let worker = scope.spawn(move || {
+                ready.send(()).unwrap();
+                let observed = exec.execute(&mut reader, &check[0]).unwrap();
+                run_batch(exec, &mut other, &DEPOSIT.replace("100", "50"));
+                done.send(()).unwrap();
+                (observed, other)
+            });
+            started.recv().unwrap();
+            // A pooled reader can proceed with a committed snapshot. A
+            // single-session store may block until rollback. Check the data
+            // after joining either way, without asserting timing.
+            let _ = finished.recv_timeout(Duration::from_millis(200));
+            tx.rollback().unwrap();
+            let (observed, mut other) = worker.join().unwrap();
+            assert_money(&observed.variables["bank"], "0", "no dirty read");
+            let kept = run_batch(exec, &mut other, CHECK_BANK);
+            assert_money(
+                &kept[0].variables["bank"],
+                "50",
+                "independent commit survives",
+            );
+        });
+        let original = run_batch(exec, ctx, CHECK_BANK);
+        assert_money(&original[0].variables["bank"], "0", "owner rolled back");
+    }
+);
+
+backend_test!(
+    manual_boundaries_and_abandoned_transactions,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, OPEN_BOOKS);
+        let boundaries = lexer::parse("BEGIN; COMMIT; ROLLBACK;").unwrap();
+        for stmt in &boundaries {
+            let err = exec.execute(ctx, stmt).unwrap_err();
+            assert!(err.to_string().contains("execute_script"), "{err}");
+            assert_eq!(ctx.transaction_id, None);
+        }
+        let deposit = lexer::parse(DEPOSIT).unwrap();
+        let mut other = ctx.clone();
+        {
+            let mut tx = exec.begin_transaction(ctx).unwrap();
+            tx.execute(&deposit[0]).unwrap();
+            for stmt in &boundaries {
+                assert!(tx.execute(stmt).is_err());
+            }
+            // Dropping without a boundary must roll back before releasing the session.
+        }
+        let discarded = run_batch(exec, &mut other, CHECK_BANK);
+        assert_money(
+            &discarded[0].variables["bank"],
+            "0",
+            "abandoned transaction",
+        );
+
+        let mut tx = exec.begin_transaction(ctx).unwrap();
+        tx.execute(&deposit[0]).unwrap();
+        tx.commit().unwrap();
+        let kept = run_batch(exec, &mut other, CHECK_BANK);
+        assert_money(&kept[0].variables["bank"], "100", "explicit commit");
+    }
+);
+
+backend_test!(
+    manual_writes_stay_in_the_initial_entity,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, &format!("{OPEN_BOOKS} CREATE ENTITY 'second';"));
+        let mut other = ctx.clone();
+        run_batch(
+            exec,
+            &mut other,
+            &format!("USE ENTITY 'second'; {OPEN_BOOKS}"),
+        );
+        let deposit = lexer::parse(DEPOSIT).unwrap();
+        let mut tx = exec.begin_transaction(ctx).unwrap();
+        tx.execute(&deposit[0]).unwrap();
+        tx.execute(&lexer::parse("USE ENTITY 'second'").unwrap()[0])
+            .unwrap();
+        let error = tx.execute(&deposit[0]).unwrap_err();
+        assert!(error.to_string().contains("initial entity"), "{error}");
+        tx.rollback().unwrap();
+        assert_eq!(ctx.entity_id.as_ref(), "default");
+        let rows = run_batch(exec, &mut other, CHECK_BANK);
+        assert_money(&rows[0].variables["bank"], "0", "no second write");
+        // A complete script can lock both entities before either posting.
+        run_batch(
+            exec,
+            ctx,
+            &format!("{DEPOSIT} USE ENTITY 'second'; {DEPOSIT}"),
+        );
+        let rows = run_batch(exec, &mut other, CHECK_BANK);
+        assert_money(&rows[0].variables["bank"], "100", "multi-book script");
+    }
+);
+
+#[test]
+fn manual_sqlite_transaction_cannot_resume_after_automatic_rollback() {
+    let path = std::env::temp_dir().join(format!("dblentry-{}.db", uuid::Uuid::new_v4()));
+    let (exec, mut ctx) = setup_sqlite_at(path.to_str().unwrap());
+    run_batch(&exec, &mut ctx, OPEN_BOOKS);
+    // RAISE(ROLLBACK) deterministically exercises the same autocommit
+    // transition as a full disk, without exhausting the filesystem.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER lose_transaction BEFORE INSERT ON accounts
+         BEGIN SELECT RAISE(ROLLBACK, 'forced automatic rollback'); END;",
+        )
+        .unwrap();
+    let deposit = lexer::parse(DEPOSIT).unwrap();
+    let mut tx = exec.begin_transaction(&mut ctx).unwrap();
+    tx.execute(&deposit[0]).unwrap();
+    assert!(tx
+        .execute(&lexer::parse("CREATE ACCOUNT @fail ASSET").unwrap()[0])
+        .is_err());
+    assert!(tx.execute(&deposit[0]).is_err());
+    assert!(tx.commit().is_err());
+    let rows = run_batch(&exec, &mut ctx, CHECK_BANK);
+    assert_money(&rows[0].variables["bank"], "0", "automatic rollback");
+    run_batch(&exec, &mut ctx, DEPOSIT);
+    drop(exec);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore]
+fn manual_postgres_snapshot_survives_concurrent_commit() {
+    if !postgres_available() {
+        return;
+    }
+    let (exec, mut ctx) = setup_postgres();
+    run_batch(&exec, &mut ctx, OPEN_BOOKS);
+    let mut other = ctx.clone();
+    let mut tx = exec.begin_transaction(&mut ctx).unwrap();
+    let read = lexer::parse(CHECK_BANK).unwrap();
+    let before = tx.execute(&read[0]).unwrap();
+    assert_money(&before.variables["bank"], "0", "snapshot start");
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| run_batch(&exec, &mut other, DEPOSIT))
+            .join()
+            .unwrap();
+    });
+    let after = tx.execute(&read[0]).unwrap();
+    assert_money(&after.variables["bank"], "0", "same snapshot");
+    tx.commit().unwrap();
+    let latest = run_batch(&exec, &mut ctx, CHECK_BANK);
+    assert_money(&latest[0].variables["bank"], "100", "new snapshot");
+}
+
+#[test]
+#[ignore]
+fn manual_postgres_rejects_writes_after_losing_its_session() {
+    if !postgres_available() {
+        return;
+    }
+    use dblentry_postgres::PostgresStorage;
+    let url = pg_connection_string();
+    let mut control = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // Identify only this test's own dedicated connection.
+    let name = format!("manual_{}", uuid::Uuid::new_v4().simple());
+    let tagged = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{sep}application_name={name}")
+    } else {
+        format!("{url} application_name={name}")
+    };
+    let storage = Arc::new(PostgresStorage::with_pool_size(&tagged, 1).unwrap());
+    let (exec, mut ctx) = setup_with_storage(storage.clone());
+    run_batch(
+        &exec,
+        &mut ctx,
+        &format!("CREATE ENTITY '{name}'; USE ENTITY '{name}'; {OPEN_BOOKS}"),
+    );
+    let mut tx = exec.begin_transaction(&mut ctx).unwrap();
+    let deposit = lexer::parse(DEPOSIT).unwrap();
+    tx.execute(&deposit[0]).unwrap();
+    let nested = storage.begin_transaction().unwrap();
+    let stopped: bool = control
+        .query_one(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+         WHERE application_name = $1 AND datname = current_database() AND usename = current_user",
+            &[&name],
+        )
+        .unwrap()
+        .get(0);
+    assert!(stopped);
+    assert!(storage.rollback_transaction(nested).is_err());
+    assert!(!storage.session_in_use_on_current_thread());
+    assert!(tx.execute(&deposit[0]).is_err());
+    assert!(tx.rollback().is_err());
+    let rows = run_batch(&exec, &mut ctx, CHECK_BANK);
+    assert_money(
+        &rows[0].variables["bank"],
+        "0",
+        "lost session cannot commit a later write",
+    );
 }

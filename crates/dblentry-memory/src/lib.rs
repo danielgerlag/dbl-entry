@@ -437,6 +437,11 @@ impl StorageBackend for InMemoryStorage {
         }
     }
 
+    fn is_current_transaction(&self, id: TransactionId) -> bool {
+        let _session = self.session.lock();
+        self.snapshots.read().unwrap().contains_key(&id)
+    }
+
     fn begin_transaction(&self) -> Result<TransactionId, StorageError> {
         let _session = self.session.lock();
         let tx_id = self.tx_counter.fetch_add(1, Ordering::SeqCst);

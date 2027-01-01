@@ -639,6 +639,7 @@ dependencies = [
  "proptest",
  "prost",
  "reqwest",
+ "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

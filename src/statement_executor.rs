@@ -92,6 +92,34 @@ struct ScriptTransaction<'a> {
     storage: &'a dyn StorageBackend,
     outer: Option<TransactionId>,
     context: ExecutionContext,
+    // Drop runs before this guard releases the session, including on unwind.
+    _session: Option<dblentry_core::transactions::SessionGuard<'a>>,
+}
+
+impl ScriptTransaction<'_> {
+    fn commit(mut self, caller: &mut ExecutionContext) -> Result<(), EvaluationError> {
+        if self.context.transaction_id.is_some() {
+            return Err(EvaluationError::InvalidArgument(
+                "BEGIN requires COMMIT or ROLLBACK".into(),
+            ));
+        }
+        let id = self
+            .outer
+            .ok_or(crate::storage::StorageError::NoActiveTransaction)?;
+        self.storage.commit_transaction(id)?;
+        self.outer = None;
+        std::mem::swap(caller, &mut self.context);
+        Ok(())
+    }
+
+    fn rollback(mut self) -> Result<(), EvaluationError> {
+        let id = self
+            .outer
+            .ok_or(crate::storage::StorageError::NoActiveTransaction)?;
+        self.storage.rollback_transaction(id)?;
+        self.outer = None;
+        Ok(())
+    }
 }
 
 impl Drop for ScriptTransaction<'_> {
@@ -104,6 +132,55 @@ impl Drop for ScriptTransaction<'_> {
                 tracing::error!(id, %error, "Failed to roll back script");
             }
         }
+    }
+}
+
+/// An interactive transaction pinned to the current thread. Unfinished work
+/// rolls back before the guard releases the storage session.
+#[must_use = "dropping the transaction rolls it back"]
+pub struct ManualTransaction<'a> {
+    executor: &'a StatementExecutor,
+    caller: &'a mut ExecutionContext,
+    script: ScriptTransaction<'a>,
+}
+
+impl ManualTransaction<'_> {
+    /// A recoverable error rolls back the failing statement. If the database
+    /// discards the transaction, the handle rejects all further statements.
+    pub fn execute(&mut self, statement: &Statement) -> Result<ExecutionResult, EvaluationError> {
+        let id = self
+            .script
+            .outer
+            .ok_or(crate::storage::StorageError::NoActiveTransaction)?;
+        if !self.script.storage.is_current_transaction(id) {
+            return Err(crate::storage::StorageError::NoActiveTransaction.into());
+        }
+        if matches!(statement, Statement::Get(_) | Statement::UseEntity(_)) {
+            // A PostgreSQL read error can abort the transaction too. Keep the
+            // original snapshot and isolate the error inside a savepoint.
+            return self
+                .executor
+                .transaction_inner(&mut self.script.context, None, |_, ctx| {
+                    self.executor
+                        .execute_statement(ctx, statement)
+                        .map(TransactionOutcome::Commit)
+                });
+        }
+        if self.script.context.entity_id != self.caller.entity_id {
+            return Err(EvaluationError::InvalidArgument(
+                "manual transactions can write only to the initial entity. Use execute_script for multiple entities".into(),
+            ));
+        }
+        self.executor
+            .execute_one(&mut self.script.context, statement)
+    }
+
+    pub fn commit(self) -> Result<(), EvaluationError> {
+        self.script.commit(self.caller)
+    }
+
+    pub fn rollback(self) -> Result<(), EvaluationError> {
+        self.script.rollback()
     }
 }
 
@@ -124,18 +201,72 @@ impl StatementExecutor {
     }
 
     pub fn try_list_entities(&self) -> Result<Vec<Arc<str>>, dblentry_core::StorageError> {
+        self.require_free_session()?;
         self.storage.try_list_entities()
     }
 
     pub fn list_entities(&self) -> Vec<Arc<str>> {
-        self.storage.list_entities()
+        self.try_list_entities().unwrap_or_default()
     }
 
+    // Single-session locks are reentrant and PostgreSQL pins by thread. An
+    // independent context on this thread must never inherit either session.
+    fn require_free_session(&self) -> Result<(), crate::storage::StorageError> {
+        if self.storage.session_in_use_on_current_thread() {
+            return Err(crate::storage::StorageError::Other(
+                "this thread already owns a storage session".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Open a transaction spanning multiple interactive statements. The
+    /// returned handle owns the session until commit, rollback or drop.
+    /// Writes are limited to the initial entity to avoid acquiring another
+    /// entity lock after the shared sequence lock. Use execute_script when
+    /// multiple write entities must be locked together.
+    pub fn begin_transaction<'a>(
+        &'a self,
+        context: &'a mut ExecutionContext,
+    ) -> Result<ManualTransaction<'a>, EvaluationError> {
+        self.require_free_session()?;
+        let script = self.start_transaction(context)?;
+        // Establish PostgreSQL's repeatable-read snapshot before any queries.
+        // Individual writes still acquire the initial entity's writer lock.
+        self.storage.prepare_script(&[])?;
+        Ok(ManualTransaction {
+            executor: self,
+            caller: context,
+            script,
+        })
+    }
+
+    /// Execute one independent statement. Submit explicit FQL boundaries
+    /// together via execute_script or use begin_transaction for interactive work.
     pub fn execute(
         &self,
         context: &mut ExecutionContext,
         statement: &Statement,
     ) -> Result<ExecutionResult, EvaluationError> {
+        self.require_free_session()?;
+        self.execute_one(context, statement)
+    }
+
+    fn execute_one(
+        &self,
+        context: &mut ExecutionContext,
+        statement: &Statement,
+    ) -> Result<ExecutionResult, EvaluationError> {
+        if context.transaction_id.is_some()
+            || matches!(
+                statement,
+                Statement::Begin | Statement::Commit | Statement::Rollback
+            )
+        {
+            return Err(EvaluationError::InvalidArgument(
+                "use execute_script for BEGIN/COMMIT/ROLLBACK or begin_transaction for interactive work".into(),
+            ));
+        }
         if matches!(
             statement,
             Statement::Create(_) | Statement::Set(_) | Statement::Split(_)
@@ -145,9 +276,8 @@ impl StatementExecutor {
                 return self.execute_statement(context, statement);
             }
         }
-        // Other writes get the same atomic boundary as scripts. When
-        // the caller is inside BEGIN, this creates a savepoint and preserves
-        // the caller's transaction ID, including on error.
+        // Other writes get their own atomic boundary. Inside a manual
+        // transaction this is a savepoint, so errors preserve earlier work.
         if matches!(
             statement,
             Statement::Create(_)
@@ -157,13 +287,14 @@ impl StatementExecutor {
                 | Statement::Split(_)
                 | Statement::Set(_)
         ) {
-            let mut child = context.clone();
-            child.transaction_id = None;
-            let results = self.execute_script(&mut child, std::slice::from_ref(statement))?;
-            return Ok(results
-                .into_iter()
-                .next()
-                .expect("one result per statement"));
+            return self.transaction_inner(
+                context,
+                Some(std::slice::from_ref(statement)),
+                |_, ctx| {
+                    self.execute_statement(ctx, statement)
+                        .map(TransactionOutcome::Commit)
+                },
+            );
         }
         self.execute_statement(context, statement)
     }
@@ -233,6 +364,7 @@ impl StatementExecutor {
         context: &mut ExecutionContext,
         statements: Vec<Statement>,
     ) -> Result<Vec<ExecutionResult>, EvaluationError> {
+        self.require_free_session()?;
         let executor = Arc::clone(self);
         let mut batch_context = context.clone();
         let (result, updated) = tokio::task::spawn_blocking(move || {
@@ -281,6 +413,7 @@ impl StatementExecutor {
             &mut ExecutionContext,
         ) -> Result<TransactionOutcome<T>, EvaluationError>,
     ) -> Result<T, EvaluationError> {
+        self.require_free_session()?;
         self.transaction_inner(context, Some(statements), run)
     }
 
@@ -296,6 +429,25 @@ impl StatementExecutor {
         })
     }
 
+    fn start_transaction(
+        &self,
+        context: &ExecutionContext,
+    ) -> Result<ScriptTransaction<'_>, EvaluationError> {
+        if context.transaction_id.is_some() {
+            return Err(EvaluationError::General(
+                "script requires a fresh transaction".into(),
+            ));
+        }
+        let context = context.clone();
+        let session = self.storage.script_lock().map(|lock| lock.lock());
+        Ok(ScriptTransaction {
+            storage: self.storage.as_ref(),
+            outer: Some(self.storage.begin_transaction()?),
+            context,
+            _session: session,
+        })
+    }
+
     fn transaction_inner<T>(
         &self,
         context: &mut ExecutionContext,
@@ -305,18 +457,7 @@ impl StatementExecutor {
             &mut ExecutionContext,
         ) -> Result<TransactionOutcome<T>, EvaluationError>,
     ) -> Result<T, EvaluationError> {
-        if context.transaction_id.is_some() {
-            return Err(EvaluationError::General(
-                "script requires a fresh transaction".into(),
-            ));
-        }
-        let _session = self.storage.script_lock().map(|lock| lock.lock());
-        let outer = self.storage.begin_transaction()?;
-        let mut script = ScriptTransaction {
-            storage: self.storage.as_ref(),
-            outer: Some(outer),
-            context: context.clone(),
-        };
+        let mut script = self.start_transaction(context)?;
         if let Some(statements) = prepare {
             let mut entity = context.entity_id.as_ref();
             let mut writers = std::collections::BTreeSet::new();
@@ -340,19 +481,11 @@ impl StatementExecutor {
             TransactionOutcome::Rollback(value) => {
                 // A serialization conflict can leave PostgreSQL in the failed
                 // transaction state. Roll back before reporting a retry.
-                self.storage.rollback_transaction(outer)?;
-                script.outer = None;
+                script.rollback()?;
                 return Ok(value);
             }
         };
-        if script.context.transaction_id.is_some() {
-            return Err(EvaluationError::InvalidArgument(
-                "BEGIN requires COMMIT or ROLLBACK".into(),
-            ));
-        }
-        self.storage.commit_transaction(outer)?;
-        script.outer = None;
-        std::mem::swap(context, &mut script.context);
+        script.commit(context)?;
         Ok(results)
     }
 
