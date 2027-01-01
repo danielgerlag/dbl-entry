@@ -28,7 +28,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -70,10 +70,33 @@ jobs:
 
   docker:
     name: Docker Build
-    runs-on: ubuntu-latest
+    # Playwright 1.58 supports Ubuntu 24.04 for its Chromium dependencies.
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build Docker image
         run: |
           docker build -t dblentry:${{ github.sha }} .
           docker run --rm dblentry:${{ github.sha }} --help
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Test and build the Vue frontend
+        working-directory: ui
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Exercise the production UI against the packaged service
+        working-directory: ui
+        run: |
+          npx playwright install --with-deps chromium
+          container=$(docker run --rm -d -p 127.0.0.1:3001:3000 dblentry:${{ github.sha }})
+          trap 'docker stop "$container"' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3001/health
+          npm run test:smoke
