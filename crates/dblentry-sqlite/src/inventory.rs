@@ -169,6 +169,23 @@ pub(super) fn selected_lots(
     Ok(lots)
 }
 
+pub(super) fn mark_change(
+    conn: &Connection,
+    entity: &str,
+    account: &str,
+    date: Option<Date>,
+) -> Result<(), StorageError> {
+    if let Some(day) = date {
+        conn.execute(
+            "UPDATE accounts SET last_lot_change=?3 WHERE entity_id=?1 AND id=?2
+             AND (last_lot_change IS NULL OR last_lot_change < ?3)",
+            params![entity, account, date_to_str(day)],
+        )
+        .map_err(db_error)?;
+    }
+    Ok(())
+}
+
 pub(super) fn remember(conn: &Connection, id: i64, date: Option<Date>) -> Result<(), StorageError> {
     if let Some(day) = date {
         conn.execute(
@@ -189,10 +206,31 @@ pub(super) fn deplete_selected(
     units: Decimal,
     method: &CostMethod,
     dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-) -> Result<Decimal, StorageError> {
+) -> Result<dblentry_core::depletion::Sale, StorageError> {
     let lots = selected_lots(conn, entity_id, account_id, date, dimensions)?;
     let sale = dblentry_core::depletion::plan(lots, units, method)?;
-    for (id, holding) in sale.remaining {
+    let mut query = conn
+        .prepare_cached(
+            "SELECT dimension_key,dimension_type,dimension_value
+         FROM lot_dimensions WHERE lot_id=?1",
+        )
+        .map_err(db_error)?;
+    let result = sale.allocations(|id| {
+        let mut tags = BTreeMap::new();
+        let mut rows = query.query([id]).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let key: String = row.get(0).map_err(db_error)?;
+            let kind: String = row.get(1).map_err(db_error)?;
+            let value: String = row.get(2).map_err(db_error)?;
+            tags.insert(key.into(), decode(&kind, &value)?);
+        }
+        Ok(tags)
+    })?;
+    if !sale.changes.is_empty() {
+        mark_change(conn, entity_id, account_id, date)?;
+    }
+    for change in sale.changes {
+        let (id, holding) = (change.id, change.remaining);
         remember(conn, id, date)?;
         let cost = holding.cost.map(|value| value.to_string());
         let changed = conn
@@ -205,5 +243,5 @@ pub(super) fn deplete_selected(
             return Err(StorageError::DatabaseError("Lot update failed".into()));
         }
     }
-    Ok(sale.cost)
+    Ok(result)
 }

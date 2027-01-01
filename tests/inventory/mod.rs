@@ -160,6 +160,17 @@ backend_test!(
     }
 );
 
+fn check_upgraded_history(exec: &StatementExecutor, ctx: &mut ExecutionContext) {
+    history(exec, ctx);
+    // The last change was the May credit. The August purchase is not a mutation.
+    let earlier = lexer::parse(&EARLY.replace("02-01", "04-30")).unwrap();
+    let error = exec.execute_script(ctx, &earlier).unwrap_err();
+    assert!(error.to_string().contains("backdate"), "{error}");
+    run_batch(exec, ctx, &EARLY.replace("02-01", "05-01"));
+}
+
+const DROP_CHANGE_DATE: &str = "ALTER TABLE accounts DROP COLUMN last_lot_change;";
+
 #[test]
 fn sqlite_history_survives_reopen() {
     let path = std::env::temp_dir().join(format!("history-{}.db", uuid::Uuid::new_v4()));
@@ -168,9 +179,13 @@ fn sqlite_history_survives_reopen() {
         let (exec, mut ctx) = setup_sqlite_at(db);
         post(&exec, &mut ctx);
     }
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(DROP_CHANGE_DATE)
+        .unwrap();
     {
         let (exec, mut ctx) = setup_sqlite_at(db);
-        history(&exec, &mut ctx);
+        check_upgraded_history(&exec, &mut ctx);
     }
     std::fs::remove_file(path).unwrap();
 }
@@ -185,10 +200,14 @@ fn postgres_history_survives_reopen() {
         let (exec, mut ctx) = setup_postgres();
         post(&exec, &mut ctx);
     }
+    postgres::Client::connect(&pg_connection_string(), postgres::NoTls)
+        .unwrap()
+        .batch_execute(DROP_CHANGE_DATE)
+        .unwrap();
     let (exec, mut ctx) = setup_with_storage(Arc::new(
         dblentry_postgres::PostgresStorage::new(&pg_connection_string()).unwrap(),
     ));
-    history(&exec, &mut ctx);
+    check_upgraded_history(&exec, &mut ctx);
 }
 
 backend_test!(
@@ -232,5 +251,164 @@ backend_test!(
         assert_eq!(lots.len(), 2);
         assert!(lots.iter().all(|lot| lot.dimensions.len() == 2));
         assert_eq!(lots[0].total_cost + lots[1].total_cost, 60.into());
+    }
+);
+
+backend_test!(
+    late_acquisitions_cannot_rewrite_sales_credits_or_splits,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        for (index, action) in [
+            "SELL 1 UNITS OF @fund AT 30 ON 2024-04-01 METHOD FIFO PROCEEDS @cash GAIN_LOSS @gain DESCRIPTION 'sale';",
+            "SPLIT @fund 2 FOR 1 2024-04-01;",
+            "CREATE JOURNAL 2024-04-01, 20, 'out' DEBIT @cash, CREDIT @fund 1 UNITS AT 20;",
+        ].into_iter().enumerate() {
+            run_batch(exec,ctx,&format!("CREATE ENTITY 'book{index}'; USE ENTITY 'book{index}'; {OPEN}
+                CREATE JOURNAL 2024-03-01, 20, 'March' DEBIT @fund 1 UNITS AT 20, CREDIT @cash; {action}"));
+            let backfill = lexer::parse("
+                CREATE JOURNAL 2024-02-01, 1, 'must roll back' DEBIT @cash, CREDIT @gain;
+                CREATE JOURNAL 2024-02-01, 10, 'late' DEBIT @fund 1 UNITS AT 10, CREDIT @cash;").unwrap();
+            let error = exec.execute_script(ctx,&backfill).unwrap_err();
+            assert!(error.to_string().contains("backdate"),"{error}");
+            let rows=run_batch(exec,ctx,"GET units(@fund,2024-04-01) AS qty, balance(@fund,2024-04-01) AS book,
+                balance(@gain,2024-04-01) AS gain, units(@fund,2024-02-28) AS february;");
+            let vars=&rows[0].variables;
+            assert_money(&vars["february"], "0","no backfill");
+            assert_money(&vars["qty"], if index==1 {"2"} else {"0"},"quantity unchanged");
+            assert_money(&vars["book"], if index==1 {"20"} else {"0"},"basis unchanged");
+            assert_money(&vars["gain"], if index==0 {"10"} else {"0"},"batch rollback");
+            // Same-day operations follow the already committed lot change.
+            run_batch(exec,ctx,"CREATE JOURNAL 2024-04-01, 10, 'later' DEBIT @fund 1 UNITS AT 10, CREDIT @cash;");
+        }
+    }
+);
+
+backend_test!(
+    ordinary_unit_credits_require_the_actual_fifo_basis,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{OPEN}
+            CREATE JOURNAL 2024-02-01, 10, 'first' DEBIT @fund 1 UNITS AT 10, CREDIT @cash;
+            CREATE JOURNAL 2024-02-02, 20, 'second' DEBIT @fund 1 UNITS AT 20, CREDIT @cash;"
+            ),
+        );
+        for (qty, price, amount) in [(1, 30, 30), (1, 5, 5), (2, 10, 20)] {
+            let bad = lexer::parse(&format!(
+                "CREATE JOURNAL 2024-03-01, {amount}, 'out'
+                DEBIT @cash, CREDIT @fund {qty} UNITS AT {price};"
+            ))
+            .unwrap();
+            let err = exec.execute(ctx, &bad[0]).unwrap_err();
+            assert!(err.to_string().contains("carrying cost"), "{err}");
+            let r = run_batch(
+                exec,
+                ctx,
+                "GET balance(@fund,2024-03-01) AS book, units(@fund,2024-03-01) AS qty,
+                balance(@cash,2024-03-01) AS cash;",
+            );
+            for (k, v) in [("book", "30"), ("qty", "2"), ("cash", "-30")] {
+                assert_money(&r[0].variables[k], v, k);
+            }
+        }
+        let rows = run_batch(
+            exec,
+            ctx,
+            "CREATE JOURNAL 2024-03-01, 30, 'out'
+            DEBIT @cash, CREDIT @fund 2 UNITS AT 15;
+            GET balance(@fund,2024-03-01) AS book, units(@fund,2024-03-01) AS qty,
+                unrealized_gain(@fund,2024-03-01) AS unrealized;",
+        );
+        for key in ["book", "qty", "unrealized"] {
+            assert_money(&rows.last().unwrap().variables[key], "0", key);
+        }
+    }
+);
+
+backend_test!(
+    parent_sales_preserve_child_cost_proceeds_and_gain,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        for method in ["FIFO", "LIFO", "AVERAGE"] {
+            run_batch(exec,ctx,&format!("CREATE ENTITY '{method}'; USE ENTITY '{method}'; {OPEN}
+                CREATE JOURNAL 2024-02-01, 20, 'A' FOR Client='P/A', Desk=1 DEBIT @fund 2 UNITS AT 10, CREDIT @cash;
+                CREATE JOURNAL 2024-02-02, 40, 'B' FOR Client='P/B', Desk=2 DEBIT @fund 2 UNITS AT 20, CREDIT @cash;"));
+            let wrong=lexer::parse("CREATE JOURNAL 2024-03-01, 10, 'out' FOR Client='P' DEBIT @cash, CREDIT @fund 1 UNITS AT 10;").unwrap();
+            assert!(exec.execute_script(ctx, &wrong).is_err());
+            let sale = |qty| {
+                format!(
+                    "SELL {qty} UNITS OF @fund AT 15 ON 2024-04-01 FOR Client='P'
+                METHOD {method} PROCEEDS @cash GAIN_LOSS @gain DESCRIPTION 'sale';"
+                )
+            };
+            let first = run_batch(exec, ctx, &sale(2));
+            let (a, b) = match method {
+                "FIFO" => (2, 0),
+                "LIFO" => (0, 2),
+                _ => (1, 1),
+            };
+            assert_eq!(
+                first[0].journals_created,
+                if method == "AVERAGE" { 2 } else { 1 }
+            );
+            for (tag, sold, cost) in [
+                ("Client='P/A'", a, 10),
+                ("Desk=1", a, 10),
+                ("Client='P/B'", b, 20),
+                ("Desk=2", b, 20),
+            ] {
+                let rows=run_batch(exec,ctx,&format!("GET units(@fund,2024-04-01,{tag}) AS qty,
+                    balance(@fund,2024-04-01,{tag}) AS book, balance(@cash,2024-04-01,{tag}) AS cash,
+                    balance(@gain,2024-04-01,{tag}) AS gain,unrealized_gain(@fund,2024-04-01,{tag}) AS unrealized;"));
+                for (key, expected) in [
+                    ("qty", 2 - sold),
+                    ("book", (2 - sold) * cost),
+                    ("cash", sold * 15 - 2 * cost),
+                    ("gain", sold * (15 - cost)),
+                    ("unrealized", (2 - sold) * (15 - cost)),
+                ] {
+                    assert_money(&rows[0].variables[key], &expected.to_string(), tag);
+                }
+            }
+            run_batch(exec, ctx, &sale(2));
+            for tag in ["P", "P/A", "P/B"] {
+                let rows=run_batch(exec,ctx,&format!("GET balance(@fund,2024-04-01,Client='{tag}') AS book,
+                    units(@fund,2024-04-01,Client='{tag}') AS qty, unrealized_gain(@fund,2024-04-01,Client='{tag}') AS unrealized;"));
+                for k in ["book", "qty", "unrealized"] {
+                    assert_money(&rows[0].variables[k], "0", tag);
+                }
+            }
+        }
+    }
+);
+
+backend_test!(
+    failed_second_sale_group_restores_first_posting_and_lot_history,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        run_batch(exec, ctx, &format!("{OPEN}{FUTURE}{EARLY}"));
+        // The first group breaks even. Only the second needs the missing account.
+        let sale = lexer::parse(
+            "SELL 5 UNITS OF @fund AT 10 ON 2024-09-01
+            METHOD FIFO PROCEEDS @cash GAIN_LOSS @missing DESCRIPTION 'sale';",
+        )
+        .unwrap();
+        let error = exec.execute(ctx, &sale[0]).unwrap_err();
+        assert!(error.to_string().contains("missing"), "{error}");
+        position(exec, ctx, "2024-09-01", ["4", "10", "60", "20"]);
+        let rows = run_batch(
+            exec,
+            ctx,
+            "GET balance(@cash,2024-09-01) AS cash,
+            balance(@fund,2024-09-01) AS book, units(@fund,2024-09-01) AS qty;",
+        );
+        for (key, expected) in [("cash", "-70"), ("book", "70"), ("qty", "5")] {
+            assert_money(&rows[0].variables[key], expected, key);
+        }
+        // An abandoned sale must not block a subsequent purchase before its date.
+        run_batch(
+            exec,
+            ctx,
+            "CREATE JOURNAL 2024-06-01, 10, 'new' DEBIT @fund 1 UNITS AT 10, CREDIT @cash;",
+        );
     }
 );

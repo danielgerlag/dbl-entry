@@ -105,6 +105,7 @@ pub enum LotAction {
         price: Decimal,
     },
     Deplete {
+        amount: Decimal,
         units: Decimal,
         method: super::CostMethod,
     },
@@ -147,7 +148,8 @@ impl LedgerEntryCommand {
                     .checked_div(units)
                     .ok_or_else(|| StorageError::Other("invalid unit cost".into()))?,
             },
-            Self::Credit { .. } => LotAction::Deplete {
+            Self::Credit { amount, .. } => LotAction::Deplete {
+                amount: *amount,
                 units,
                 method: super::CostMethod::Fifo,
             },

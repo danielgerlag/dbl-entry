@@ -50,7 +50,8 @@ backend_test!(
             "CREDIT @fund 2 UNITS AT 10",
             "CREDIT @fund 1 UNITS AT 10, CREDIT @fund 1 UNITS AT 10",
         ] {
-            let sql = format!("CREATE JOURNAL 2024-04-01, 20, 'out' DEBIT @cash, {legs};");
+            let sql =
+                format!("CREATE JOURNAL 2024-04-01, 20, 'out' FOR Desk='A' DEBIT @cash, {legs};");
             let err = exec
                 .execute_script(ctx, &lexer::parse(&sql).unwrap())
                 .expect_err(&sql);
@@ -288,6 +289,7 @@ backend_test!(
         run_batch(exec, ctx, OPEN);
         let tiny = "0.0000000000000000000000000001";
         let rest = "0.9999999999999999999999999999";
+        // Reopen on the sale date so subsequent cases do not backdate across a sale.
         // 10 + tiny and 11 - tiny do not fit in Decimal. Both the entire
         // holding and its carrying amount are exactly representable.
         for (method, quantities, profit) in [
@@ -300,7 +302,7 @@ backend_test!(
                     exec,
                     ctx,
                     &format!(
-                        "CREATE JOURNAL 2024-01-01, {qty}, 'in'
+                        "CREATE JOURNAL 2024-04-01, {qty}, 'in'
                     DEBIT @fund {qty} UNITS AT 1, CREDIT @cash;"
                     ),
                 );

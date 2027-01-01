@@ -201,6 +201,20 @@ impl PostgresStorage {
                 PRIMARY KEY (lot_id, changed_on)
             );
 
+            -- The preceding ALTER on lots serializes competing upgrades.
+            DO $$
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='accounts'::regclass
+                            AND attname='last_lot_change' AND NOT attisdropped) THEN
+                ALTER TABLE accounts ADD COLUMN last_lot_change TEXT;
+                UPDATE accounts SET last_lot_change=history.latest
+                FROM (SELECT l.entity_id, l.account_id, MAX(h.changed_on) AS latest
+                      FROM lot_history h JOIN lots l ON l.id=h.lot_id
+                      GROUP BY l.entity_id, l.account_id) AS history
+                WHERE accounts.entity_id=history.entity_id AND accounts.id=history.account_id;
+              END IF;
+            END $$;
+
             CREATE TABLE IF NOT EXISTS lot_dimensions (
                 lot_id BIGINT NOT NULL REFERENCES lots(id),
                 dimension_key TEXT NOT NULL,
@@ -480,7 +494,7 @@ impl StorageBackend for PostgresStorage {
             let account_id = entry.account_id();
             let row = client
                 .query_opt(
-                    "SELECT account_type, unit_rate_id FROM accounts WHERE entity_id = $1 AND id = $2",
+                    "SELECT account_type, unit_rate_id, last_lot_change FROM accounts WHERE entity_id = $1 AND id = $2",
                     &[&entity_id, &account_id.as_ref()],
                 )
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?
@@ -488,6 +502,7 @@ impl StorageBackend for PostgresStorage {
 
             let acct_type_str: String = row.get(0);
             let unit_rate_id: Option<String> = row.get(1);
+            let last_change: Option<&str> = row.get(2);
             let acct_type = str_to_account_type(&acct_type_str);
             let signed_amount = entry.signed_amount(&acct_type);
 
@@ -529,6 +544,11 @@ impl StorageBackend for PostgresStorage {
                     cost: amount,
                     price: cost_per_unit,
                 }) => {
+                    if last_change.is_some_and(|day| day > date_str.as_str()) {
+                        return Err(StorageError::Other(
+                            "Cannot backdate a purchase across a later lot change".into(),
+                        ));
+                    }
                     let units_str = unit_count.to_string();
                     let cpu_str = cost_per_unit.to_string();
                     let lot_row = client
@@ -551,8 +571,12 @@ impl StorageBackend for PostgresStorage {
                             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                     }
                 }
-                Some(LotAction::Deplete { units, method }) => {
-                    inventory::deplete_selected(
+                Some(LotAction::Deplete {
+                    units,
+                    method,
+                    amount,
+                }) => {
+                    let sale = inventory::deplete_selected(
                         &mut client,
                         entity_id,
                         account_id,
@@ -561,6 +585,7 @@ impl StorageBackend for PostgresStorage {
                         &method,
                         &command.dimensions,
                     )?;
+                    sale.validate_credit(amount, &command.dimensions)?;
                 }
             }
         }
@@ -1004,7 +1029,7 @@ impl StorageBackend for PostgresStorage {
         self.deplete_lots_at(entity_id, account_id, None, units, method, dimensions)
     }
 
-    fn deplete_lots_at(
+    fn deplete_with_allocations(
         &self,
         entity_id: &str,
         account_id: &str,
@@ -1012,10 +1037,12 @@ impl StorageBackend for PostgresStorage {
         units: Decimal,
         method: &CostMethod,
         dimensions: &BTreeMap<Arc<str>, Arc<DataValue>>,
-    ) -> Result<Decimal, StorageError> {
+    ) -> Result<dblentry_core::depletion::Sale, StorageError> {
         if self.pool.pinned().is_none() {
             return self.standalone(|| {
-                self.deplete_lots_at(entity_id, account_id, date, units, method, dimensions)
+                self.deplete_with_allocations(
+                    entity_id, account_id, date, units, method, dimensions,
+                )
             });
         }
         // Take the entity lock in a separate statement. At READ COMMITTED
@@ -1084,7 +1111,7 @@ impl StorageBackend for PostgresStorage {
                 units.push(ratio.units(holding.units)?.to_string());
                 prices.push(ratio.price(price)?.to_string());
             }
-            inventory::remember(&mut client, &ids, date)?;
+            inventory::remember(&mut client, entity_id, account_id, &ids, date)?;
             client
                 .execute(
                     "UPDATE lots SET units_remaining = v.units, cost_per_unit = v.price, remaining_cost = v.cost
