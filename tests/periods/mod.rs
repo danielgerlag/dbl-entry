@@ -562,3 +562,32 @@ backend_test!(
         assert!(exec.execute_script(ctx, &invalid).is_err());
     }
 );
+
+backend_test!(
+    percentage_boundaries_and_keyword_modulo_operands,
+    |exec: &StatementExecutor, ctx: &mut ExecutionContext| {
+        ctx.variables.insert("end".into(), DataValue::Int(5));
+        ctx.variables.insert("as".into(), DataValue::Int(5));
+        let rows = run_batch(
+            exec,
+            ctx,
+            &format!(
+                "{BOOK}
+            CREATE JOURNAL 2024-01-01, 8, 'tagged' FOR Share=25% DEBIT @cash, CREDIT @income;
+            GET 25% = 25% AS same, 25% IN [25%] AS found, 20% < 25% AS smaller,
+                balance(@cash,2024-01-01,Share=25%) AS tagged,
+                CASE WHEN TRUE THEN 15% ELSE 0% END AS chosen,
+                17%end AS compact, 17 % end AS spaced, 17% end AS right_space, 17%as AS alias_mod;"
+            ),
+        );
+        let vars = &rows.last().unwrap().variables;
+        for key in ["same", "found", "smaller"] {
+            assert_eq!(vars[key], DataValue::Bool(true), "{key}");
+        }
+        assert_money(&vars["tagged"], "8", "percentage dimension");
+        assert_eq!(vars["chosen"], DataValue::Percentage(Decimal::new(15, 2)));
+        for key in ["compact", "spaced", "right_space", "alias_mod"] {
+            assert_eq!(vars[key], DataValue::Int(2), "{key}");
+        }
+    }
+);

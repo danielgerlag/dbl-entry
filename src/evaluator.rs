@@ -53,6 +53,7 @@ fn numeric(value: &DataValue) -> Result<Decimal, EvaluationError> {
 fn compare(left: &DataValue, right: &DataValue) -> Result<std::cmp::Ordering, EvaluationError> {
     match (left, right) {
         (DataValue::Date(a), DataValue::Date(b)) => Ok(a.cmp(b)),
+        (DataValue::Percentage(a), DataValue::Percentage(b)) => Ok(a.cmp(b)),
         _ => Ok(numeric(left)?.cmp(&numeric(right)?)),
     }
 }
