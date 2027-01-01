@@ -67,3 +67,22 @@ test('portfolio query preserves historical holdings and calculates realized and 
     await expect(result).toContainText(value)
   }
 })
+
+test('a late balance sheet cannot overwrite the selected income statement', async ({ page }) => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/api/v1/fql', async route => {
+    if (route.request().postData()?.includes('trial_balance')) await gate
+    await route.continue()
+  })
+  const pending = page.waitForRequest(r => !!r.postData()?.includes('trial_balance'))
+  await page.goto('/reports')
+  await pending
+  await page.getByRole('tab', { name: 'Income Statement' }).click()
+  await expect(page.locator('.grand-total-row:visible')).toContainText('Net Income')
+  const late = page.waitForResponse(r => !!r.request().postData()?.includes('trial_balance'))
+  release()
+  await (await late).finished()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await expect(page.locator('.grand-total-row:visible')).toContainText('Net Income')
+})

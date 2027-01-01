@@ -219,7 +219,9 @@ const totalRevenue = computed(() => sumBalances(revenue.value))
 const totalExpenses = computed(() => sumBalances(expenses.value))
 const hasIncomeStatementData = computed(() => isItems.value.length > 0)
 
+let latestRequest = 0
 async function fetchReport() {
+  const request = ++latestRequest
   loading.value = true
   error.value = ''
   try {
@@ -229,6 +231,7 @@ async function fetchReport() {
       ? `GET trial_balance(${asOf}) AS bs`
       : `GET income_statement(${from}, ${asOf}) AS pnl`
     const resp = await executeFqlV1(query, entityStore.activeEntity)
+    if (request !== latestRequest) return
     if (!resp.success) {
       error.value = resp.error || 'Failed to fetch report data'
       return
@@ -238,9 +241,9 @@ async function fetchReport() {
     const isVal = resp.results.find(r => r.name === 'pnl')?.value
     isItems.value = isVal?.type === 'trial_balance' ? isVal.value : []
   } catch (e: any) {
-    error.value = e.message || 'An error occurred'
+    if (request === latestRequest) error.value = e.message || 'An error occurred'
   } finally {
-    loading.value = false
+    if (request === latestRequest) loading.value = false
   }
 }
 
