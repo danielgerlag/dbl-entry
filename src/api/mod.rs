@@ -37,7 +37,7 @@ pub fn evaluation_status(error: &EvaluationError) -> StatusCode {
         ) => StatusCode::NOT_FOUND,
         E::DivideByZero
         | E::General(_)
-        | E::StorageError(S::Other(_) | S::UnbalancedJournal(_)) => {
+        | E::StorageError(S::Other(_) | S::UnbalancedJournal(_) | S::AmountPrecision) => {
             StatusCode::UNPROCESSABLE_ENTITY
         }
         E::InvalidType

@@ -4,7 +4,7 @@ use bigdecimal::BigDecimal;
 use rust_decimal::Decimal;
 
 fn precision_error() -> StorageError {
-    StorageError::Other("amount exceeds decimal precision".into())
+    StorageError::AmountPrecision
 }
 
 pub fn decimal_value(value: &str) -> Result<Decimal, StorageError> {
@@ -48,7 +48,13 @@ impl ExactSum {
     }
 
     pub fn finish(self) -> Result<Decimal, StorageError> {
-        decimal_value(&self.0.normalized().to_plain_string())
+        decimal_value(&self.into_exact_string())
+    }
+
+    /// Keep the wide result intact across SQL function boundaries. Narrow it
+    /// with decimal_value where a domain error can reach the caller.
+    pub fn into_exact_string(self) -> String {
+        self.0.normalized().to_plain_string()
     }
 }
 

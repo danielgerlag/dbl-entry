@@ -197,6 +197,13 @@ impl StorageBackend for InMemoryStorage {
             .get_mut(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
 
+        command.validate_unit_accounts(|id| {
+            if !entity.ledger_accounts.contains_key(id) {
+                return Err(StorageError::AccountNotFound(id.into()));
+            }
+            Ok(entity.lot_stores.contains_key(id))
+        })?;
+
         // Each leg sees the staged effects of earlier legs in this journal.
         let mut staged: BTreeMap<Arc<str>, LotEdits> = BTreeMap::new();
         for leg in &command.ledger_entries {

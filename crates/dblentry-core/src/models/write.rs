@@ -15,6 +15,33 @@ pub struct CreateJournalCommand {
 }
 
 impl CreateJournalCommand {
+    /// Validate both sides before allocating a sequence or writing any legs.
+    pub fn validate_unit_accounts(
+        &self,
+        mut tracks_units: impl FnMut(&str) -> Result<bool, crate::StorageError>,
+    ) -> Result<(), crate::StorageError> {
+        for leg in &self.ledger_entries {
+            if let LedgerEntryCommand::Debit {
+                units: Some(_),
+                account_id,
+                ..
+            }
+            | LedgerEntryCommand::Credit {
+                units: Some(_),
+                account_id,
+                ..
+            } = leg
+            {
+                if !tracks_units(account_id)? {
+                    return Err(crate::StorageError::Other(format!(
+                        "Account @{account_id} is not a unit account"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Check resolved amounts, including implicit amounts, unit prices and generated postings.
     pub fn validate_balance(&self) -> Result<(), crate::StorageError> {
         self.balanced_total().map(|_| ())
