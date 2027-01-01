@@ -136,7 +136,16 @@ impl StatementExecutor {
         context: &mut ExecutionContext,
         statement: &Statement,
     ) -> Result<ExecutionResult, EvaluationError> {
-        // Standalone writes get the same atomic boundary as scripts. When
+        if matches!(
+            statement,
+            Statement::Create(_) | Statement::Set(_) | Statement::Split(_)
+        ) {
+            if let Some(lock) = self.storage.atomic_write_lock() {
+                let _session = lock.lock();
+                return self.execute_statement(context, statement);
+            }
+        }
+        // Other writes get the same atomic boundary as scripts. When
         // the caller is inside BEGIN, this creates a savepoint and preserves
         // the caller's transaction ID, including on error.
         if matches!(

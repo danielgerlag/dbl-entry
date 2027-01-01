@@ -591,6 +591,9 @@ impl StorageBackend for SqliteStorage {
                             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                         }
                     }
+                    if !remaining.is_zero() {
+                        return Err(StorageError::Other("Insufficient units".into()));
+                    }
                 }
             }
         }

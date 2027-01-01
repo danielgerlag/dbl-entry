@@ -60,6 +60,13 @@ pub trait StorageBackend: Send + Sync {
         Some(self.session_lock())
     }
 
+    /// Opt in when CREATE, SET and SPLIT validate or stage all changes
+    /// before applying them. The executor holds this lock across evaluation
+    /// and the single storage operation instead of creating a full snapshot.
+    fn atomic_write_lock(&self) -> Option<&crate::transactions::SessionLock> {
+        None
+    }
+
     /// Establish a consistent read snapshot or coordinate writes to the specified books.
     fn prepare_script(&self, _write_entities: &[&str]) -> Result<(), StorageError> {
         Ok(())

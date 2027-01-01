@@ -86,6 +86,10 @@ impl StorageBackend for InMemoryStorage {
         &self.session
     }
 
+    fn atomic_write_lock(&self) -> Option<&SessionLock> {
+        Some(&self.session)
+    }
+
     fn create_entity(&self, entity_id: &str) -> Result<(), StorageError> {
         let _session = self.session.lock();
         let mut entities = self.entities.write().unwrap();
@@ -185,9 +189,8 @@ impl StorageBackend for InMemoryStorage {
             .get_mut(entity_id)
             .ok_or_else(|| StorageError::EntityNotFound(entity_id.to_string()))?;
 
-        // Validate every leg before posting any. Stage changes only for
-        // affected lot stores, including repeated legs against the same lot.
-        let mut staged = BTreeMap::new();
+        // Each leg sees the staged effects of earlier legs in this journal.
+        let mut staged: BTreeMap<Arc<str>, LotEdits> = BTreeMap::new();
         for leg in &command.ledger_entries {
             let (account_id, units) = match leg {
                 LedgerEntryCommand::Debit {
@@ -201,12 +204,10 @@ impl StorageBackend for InMemoryStorage {
                 return Err(StorageError::AccountNotFound(account_id.to_string()));
             }
             if let (Some(count), Some(lots)) = (units, entity.lot_stores.get(account_id)) {
-                let store = staged
-                    .entry(account_id.clone())
-                    .or_insert_with(|| lots.clone());
+                let edits = staged.entry(account_id.clone()).or_default();
                 match leg {
                     LedgerEntryCommand::Debit { amount, .. } => {
-                        store.add_lot(Lot {
+                        edits.purchases.push(Lot {
                             date: command.date,
                             units_remaining: *count,
                             cost_per_unit: if count.is_zero() {
@@ -221,12 +222,19 @@ impl StorageBackend for InMemoryStorage {
                         });
                     }
                     LedgerEntryCommand::Credit { .. } => {
-                        store.deplete_fifo(*count).map_err(StorageError::Other)?;
+                        edits.credit(lots, *count)?;
                     }
                 }
             }
         }
-        entity.lot_stores.extend(staged);
+        for (account, edits) in staged {
+            edits.apply(
+                entity
+                    .lot_stores
+                    .get_mut(&account)
+                    .expect("validated lot store"),
+            );
+        }
         let seq = self.next_sequence();
 
         let entry = JournalEntry {
@@ -848,6 +856,46 @@ fn dimensions_match_exact(
     true
 }
 
+/// Only retain purchases and affected quantities. A purchase alone never
+/// has to walk or copy the existing holding.
+#[derive(Default)]
+struct LotEdits {
+    purchases: Vec<Lot>,
+    remaining: BTreeMap<usize, Decimal>,
+}
+
+impl LotEdits {
+    fn credit(&mut self, store: &LotStoreData, mut units: Decimal) -> Result<(), StorageError> {
+        for (id, lot) in store.lots.iter().chain(&self.purchases).enumerate() {
+            if units.is_zero() {
+                break;
+            }
+            let available = self
+                .remaining
+                .get(&id)
+                .copied()
+                .unwrap_or(lot.units_remaining);
+            if available <= Decimal::ZERO {
+                continue;
+            }
+            let take = available.min(units);
+            self.remaining.insert(id, add_amount(available, -take)?);
+            units = add_amount(units, -take)?;
+        }
+        if !units.is_zero() {
+            return Err(StorageError::Other("Insufficient units".into()));
+        }
+        Ok(())
+    }
+
+    fn apply(self, store: &mut LotStoreData) {
+        store.lots.extend(self.purchases);
+        for (id, remaining) in self.remaining {
+            store.lots[id].units_remaining = remaining;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct LotStoreData {
     lots: Vec<Lot>,
@@ -856,10 +904,6 @@ struct LotStoreData {
 impl LotStoreData {
     fn new() -> Self {
         Self { lots: Vec::new() }
-    }
-
-    fn add_lot(&mut self, lot: Lot) {
-        self.lots.push(lot);
     }
 
     fn total_units(&self) -> Decimal {

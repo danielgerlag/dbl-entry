@@ -40,7 +40,7 @@ fn direct(storage: Arc<dyn StorageBackend>) {
         &format!("CREATE ENTITY '{name}'; USE ENTITY '{name}'; {OPEN_BOOKS}"),
     );
     let journal = CreateJournalCommand {
-        date: ctx.effective_date,
+        date: time::Date::from_calendar_date(2024, time::Month::February, 1).unwrap(),
         description: "invalid".into(),
         amount: Decimal::ONE,
         dimensions: Default::default(),
@@ -67,6 +67,48 @@ fn direct(storage: Arc<dyn StorageBackend>) {
             .unwrap(),
         Decimal::ZERO
     );
+    run_batch(
+        &exec,
+        &mut ctx,
+        "CREATE RATE Price; CREATE ACCOUNT @fund ASSET UNITS 'Price';
+        CREATE JOURNAL 2024-01-01, 10, 'buy' DEBIT @fund 1 UNITS AT 10, CREDIT @equity;",
+    );
+    let credit = LedgerEntryCommand::Credit {
+        account_id: "fund".into(),
+        amount: 10.into(),
+        units: Some(Decimal::ONE),
+    };
+    let bad_credit = CreateJournalCommand {
+        amount: 20.into(),
+        ledger_entries: vec![
+            LedgerEntryCommand::Debit {
+                account_id: "bank".into(),
+                amount: 20.into(),
+                units: None,
+            },
+            credit.clone(),
+            credit,
+        ],
+        ..journal
+    };
+    let original = storage.get_lots(&name, "fund", None).unwrap();
+    for nested in [false, true] {
+        let tx = nested.then(|| storage.begin_transaction().unwrap());
+        let error = storage.create_journal(&name, &bad_credit).unwrap_err();
+        assert!(error.to_string().contains("Insufficient units"), "{error}");
+        if let Some(id) = tx {
+            storage.commit_transaction(id).unwrap();
+        }
+        assert_eq!(storage.get_lots(&name, "fund", None).unwrap(), original);
+        for (account, expected) in [("bank", 0), ("fund", 10)] {
+            assert_eq!(
+                storage
+                    .get_balance(&name, account, bad_credit.date, None)
+                    .unwrap(),
+                Decimal::from(expected)
+            );
+        }
+    }
 }
 
 #[test]
