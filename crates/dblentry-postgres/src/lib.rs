@@ -486,6 +486,8 @@ impl StorageBackend for PostgresStorage {
             )
         }) {
             self.prepare_script(&[entity_id])?;
+            // Unit validation looks up accounts before the guarded journal insert.
+            self.require_entity(entity_id)?;
         }
         command
             .validate_unit_accounts(|id| Ok(self.try_get_unit_rate_id(entity_id, id)?.is_some()))?;

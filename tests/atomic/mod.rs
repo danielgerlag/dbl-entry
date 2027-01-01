@@ -62,13 +62,21 @@ fn direct(storage: Arc<dyn StorageBackend>) {
         account_type: dblentry_core::AccountType::Asset,
         unit_rate_id: None,
     };
+    let mut unit_journal = journal.clone();
+    unit_journal.ledger_entries[0] = LedgerEntryCommand::Debit {
+        account_id: "fund".into(),
+        amount: Decimal::ONE,
+        units: Some(Decimal::ONE),
+    };
     for result in [
         storage.create_account(&absent, &account),
         storage.create_rate(&absent, &rate),
         storage.create_journal(&absent, &journal),
+        storage.create_journal(&absent, &unit_journal),
     ] {
         assert!(
-            matches!(result, Err(dblentry_core::StorageError::EntityNotFound(id)) if id == absent)
+            matches!(&result, Err(dblentry_core::StorageError::EntityNotFound(id)) if id == &absent),
+            "{result:?}"
         );
     }
     assert!(storage.create_journal(&name, &journal).is_err());
